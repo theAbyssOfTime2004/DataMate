@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import re
 import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -539,9 +540,37 @@ def _build_unit_conversions(
                 "unit": unit,
                 "base_unit": bunit,
                 "factor": factor,
+                "_in_unit": qty_parsed[1] if qty_parsed is not None else None,
             }
         )
+    _chain_factors(rows)
     return _records_to_df(rows, UNIT_CONVERSIONS_COLUMNS)
+
+
+def _chain_factors(rows: list[dict[str, Any]]) -> None:
+    """"1 hộp = 15 vỉ" with "1 vỉ = 12 viên": a factor written in another unit of the same
+    product is turned into base units (15 x 12 = 180 viên)."""
+    by_unit: dict[tuple[Any, str], dict[str, Any]] = {}
+    for row in rows:
+        unit = normalize_label(row.get("unit"))
+        if row.get("product_key") is not None and unit is not None:
+            by_unit[(row["product_key"], unit)] = row
+
+    def in_base(row: dict[str, Any], depth: int = 0) -> Decimal | None:
+        factor = row.get("factor")
+        through = normalize_label(row.get("_in_unit"))
+        if factor is None or through is None or through == normalize_label(row.get("base_unit")):
+            return factor
+        step = by_unit.get((row.get("product_key"), through))
+        if step is None or step is row or depth > 3:
+            return factor
+        inner = in_base(step, depth + 1)
+        return None if inner is None else factor * inner
+
+    resolved = [in_base(row) for row in rows]
+    for row, factor in zip(rows, resolved, strict=True):
+        row["factor"] = factor
+        row.pop("_in_unit", None)
 
 
 def _apply_joins(
@@ -679,36 +708,187 @@ def number_columns(cells: list[tuple[str, int, str, str]]) -> list[dict[str, Any
     return out
 
 
+# "Trà sữa (M) + 2 Trân châu đen (14.000đ)": an item and add-ons in one cell, each add-on
+# with its portion count (1 when not written) and its money in brackets.
+_ADDON = re.compile(r"^(?:(\d+)\s+)?(.+?)\s*\(\s*([\d.,]+)\s*(?:đ|d|vnd|vnđ)?\s*\)$", re.IGNORECASE)
+
+
+def split_combined_items(lines: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Split cells that name an item plus add-ons ("A + 2 B (14.000đ)") into lines.
+
+    An add-on becomes a line of its own only when the shop also sells it on lines of its
+    own (as "B" or "Topping B"): the rulebook counts the item and the add-on as two
+    goods, the add-on money (in brackets, already inside the line amount) going to the
+    add-on. Quantity, price and unit of the line stay the item's.
+    """
+    from datamate.parse.money import parse_money
+
+    def key(name: str) -> str:
+        return " ".join(_fold_product_name(name).split()) if _fold_product_name(name) else ""
+
+    sold_alone = {key(str(line["product_name"])): str(line["product_name"])
+                  for line in lines if line.get("product_name") and " + " not in str(line["product_name"])}
+    out: list[dict[str, Any]] = []
+    split = 0
+    for line in lines:
+        name = line.get("product_name")
+        amount = line.get("line_amount")
+        if not name or " + " not in str(name) or amount is None:
+            out.append(line)
+            continue
+        head, *tails = [part.strip() for part in str(name).split(" + ")]
+        addons: list[tuple[str, Decimal, int]] = []
+        for tail in tails:
+            match = _ADDON.match(tail)
+            money = parse_money(match[3]) if match else None
+            if match is None or money is None:
+                addons = []
+                break
+            own = sold_alone.get(key(f"Topping {match[2]}")) or sold_alone.get(key(match[2]))
+            if own is None:
+                addons = []
+                break
+            addons.append((own, Decimal(match[1] or 1), money))
+        rest = Decimal(amount) - sum(Decimal(m) for _n, _q, m in addons)
+        if not addons or rest < 0:
+            out.append(line)
+            continue
+        split += 1
+        out.append({**line, "product_name": head, "line_amount": type(amount)(rest)})
+        for own, portions, money in addons:
+            out.append(
+                {
+                    **line,
+                    "product_id": None,
+                    "product_name": own,
+                    "qty": portions,
+                    "unit": None,
+                    "qty_base": portions,
+                    "unit_price": int(Decimal(money) / portions),
+                    "line_discount": None,
+                    "line_amount": type(amount)(money),
+                    "cost_per_unit": None,
+                    "line_no": None,
+                }
+            )
+    return out, split
+
+
+_README_CONV = re.compile(
+    r"(?<![\w.,])1\s+([^\W\d][\w ]{0,20}?)\s*=\s*(\d+(?:[.,]\d+)?)\s+([^\W\d]\w*)", re.UNICODE
+)
+
+
+def readme_unit_conversions(
+    readme: str, product_names: list[str]
+) -> list[tuple[str, str, Decimal, str]]:
+    """(product, unit, factor, base unit) from README lines such as
+    "- Pepsi 330ml: 1 thùng = 24 lon" or "Ống A, Ống B bán theo bó, 1 bó = 10 cây".
+
+    A line names its products either before a colon or by writing their full names;
+    a line that names none is skipped.
+    """
+    from datamate.query.grounding import fold
+
+    out: list[tuple[str, str, Decimal, str]] = []
+    folded = {name: f" {fold(name)} " for name in product_names}
+    for raw_line in readme.splitlines():
+        line = raw_line.strip().lstrip("-*").strip()
+        matches = list(_README_CONV.finditer(line))
+        if not matches:
+            continue
+        head = line.split(":", 1)[0] if ":" in line else ""
+        named = [n for n in product_names if head and normalize_label(head) == normalize_label(n)]
+        if not named:
+            text = f" {fold(line)} "
+            named = [n for n, f in folded.items() if f.strip() and f in text]
+        for match in matches:
+            unit, base = match[1].strip(), match[3].strip()
+            factor = Decimal(match[2].replace(",", "."))
+            if factor <= 0 or normalize_label(unit) == normalize_label(base):
+                continue
+            out.extend((name, unit, factor, base) for name in named)
+    return out
+
+
+def catalog_aliases(
+    catalog_rows: list[dict[str, Any]], name_column: str, line_labels: list[str]
+) -> dict[str, str]:
+    """Short forms -> catalog names, from a catalog column that spells most of the line
+    labels the catalog names do not ("CL 9D" -> "Cường lực 9D iPhone", a "Ghi tắt" list).
+
+    The column must hold one value per catalog row (no value naming two products) and
+    cover at least half of the labels that are not catalog names; else no aliases.
+    """
+    from datamate.query.grounding import fold
+
+    names = {fold(str(r.get(name_column) or "")) for r in catalog_rows} - {""}
+    unmatched = {fold(label) for label in line_labels} - names - {""}
+    if not unmatched or not catalog_rows:
+        return {}
+    best: dict[str, str] = {}
+    best_cover = 0.0
+    for column in catalog_rows[0]:
+        if column == name_column or str(column).startswith("__"):
+            continue
+        aliases: dict[str, str] = {}
+        clash = False
+        for row in catalog_rows:
+            alias, name = fold(str(row.get(column) or "")), str(row.get(name_column) or "").strip()
+            if not alias or not name:
+                continue
+            if aliases.get(alias, name) != name:
+                clash = True
+                break
+            aliases[alias] = name
+        if clash or not aliases:
+            continue
+        cover = len(unmatched & set(aliases)) / len(unmatched)
+        if cover > best_cover:
+            best, best_cover = aliases, cover
+    return best if best_cover >= 0.5 else {}
+
+
 def split_adjustment_lines(
     lines: list[dict[str, Any]], products_df: pd.DataFrame
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Take out lines that are order-level money, not goods.
 
-    A line name that is not in the shop's product catalog and never brings money in
-    (every amount below or at zero, some below) is a voucher, points or similar discount
-    on the whole order. The rulebook keeps such discounts out of revenue. Without a
-    catalog nothing is taken out (returns of real goods also carry negative amounts).
+    A line name that is not in the shop's product catalog and either never brings money
+    in (every amount below or at zero, some below: a voucher, points) or never has a
+    quantity (a shipping fee) is money on the whole order, not goods. The rulebook keeps
+    order discounts and shipping fees out of revenue. Without a catalog nothing is taken
+    out (returns of real goods also carry negative amounts).
     """
     if products_df.empty:
         return lines, []
     catalog = set(products_df["product_key"].dropna())
     amounts: dict[str, list[Any]] = {}
+    has_qty: dict[str, bool] = {}
     for line in lines:
         name = line.get("product_name")
         if name and line.get("product_key") not in catalog:
             amounts.setdefault(name, []).append(line.get("line_amount"))
+            has_qty[name] = has_qty.get(name, False) or line.get("qty") is not None
     labels = {
         name
         for name, values in amounts.items()
         if values
-        and all(v is not None and v <= 0 for v in values)
-        and any(v < 0 for v in values)
+        and all(v is not None for v in values)
+        and (
+            (all(v <= 0 for v in values) and any(v < 0 for v in values))
+            or not has_qty[name]
+        )
     }
     if not labels:
         return lines, []
     kept = [line for line in lines if line.get("product_name") not in labels]
+    # Goods must keep their quantities and stay the bulk of the book; otherwise the
+    # catalog or the quantity column did not map, and nothing is taken out.
+    if len(kept) < 0.5 * len(lines) or not any(line.get("qty") is not None for line in kept):
+        return lines, []
     moved = [
-        {"order_id": line["order_id"], "label": line["product_name"], "amount": -line["line_amount"]}
+        {"order_id": line["order_id"], "label": line["product_name"], "amount": abs(line["line_amount"])}
         for line in lines
         if line.get("product_name") in labels
     ]
@@ -1081,6 +1261,43 @@ def build_canonical(raw: BusinessRaw, mapping: Mapping) -> CanonicalData:
     # Step (f): joins on order_lines
     _apply_joins(parsed_lines, lines_tm.join, entity_dfs)
 
+    # Line labels written as the catalog's short forms take the catalog name.
+    tm_products = mapping.tables.get("products")
+    if tm_products is not None and tm_products.sources and tm_products.columns.get("product_name"):
+        chunks = _resolve_sources(raw, "products", tm_products.sources, [])
+        catalog_rows = [r for c in chunks for r in c.df.to_dict("records")]
+        labels = [
+            str(pl.get("product_name") or pl.get("product_id"))
+            for pl in parsed_lines
+            if pl.get("product_name") or pl.get("product_id")
+        ]
+        aliases = catalog_aliases(catalog_rows, tm_products.columns["product_name"], labels)
+        if aliases:
+            from datamate.query.grounding import fold as _fold
+
+            catalog_ids = "product_id" in tm_products.columns
+            renamed = 0
+            for pl in parsed_lines:
+                label = pl.get("product_name") or pl.get("product_id")
+                full = aliases.get(_fold(str(label))) if label else None
+                if full is None:
+                    continue
+                pl["product_name"] = full
+                if not catalog_ids:
+                    pl["product_id"] = None
+                renamed += 1
+            notes.append(f"line labels resolved through catalog short forms: {renamed}")
+        # Lines that carry only an id the catalog does not have keep it as their name.
+        if "product_id" not in tm_products.columns:
+            for pl in parsed_lines:
+                if pl.get("product_name") is None and pl.get("product_id"):
+                    pl["product_name"] = pl["product_id"]
+                    pl["product_id"] = None
+
+    parsed_lines, split_cells = split_combined_items(parsed_lines)
+    if split_cells:
+        notes.append(f"cells naming an item plus add-ons split into lines: {split_cells}")
+
     # Step (g): product_key and sequential line_no per order
     line_seq_counter: Counter[str] = Counter()
     for pl in parsed_lines:
@@ -1095,6 +1312,29 @@ def build_canonical(raw: BusinessRaw, mapping: Mapping) -> CanonicalData:
     parsed_lines, adjustment_rows = split_adjustment_lines(parsed_lines, products_df)
     if adjustment_rows:
         notes.append(f"order adjustment lines kept apart from goods: {len(adjustment_rows)}")
+
+    # README conversions fill (product, unit) pairs the conversion table does not have.
+    readme_path = raw.business_dir / "README.md"
+    if readme_path.is_file():
+        line_names = sorted({str(pl["product_name"]) for pl in parsed_lines if pl.get("product_name")})
+        extra = readme_unit_conversions(readme_path.read_text(encoding="utf-8"), line_names)
+        have = {
+            (str(r["product_key"]), normalize_label(str(r["unit"])))
+            for r in unit_conv_df.to_dict("records")
+            if r.get("product_key") is not None and r.get("unit") is not None
+        }
+        added = []
+        for name, unit, factor, base in extra:
+            pkey = _line_product_key(None, name, key_by_name)
+            if pkey is not None and (pkey, normalize_label(unit)) not in have:
+                added.append({"product_key": pkey, "unit": unit, "base_unit": base, "factor": factor})
+                have.add((pkey, normalize_label(unit)))
+        if added:
+            notes.append(f"unit conversions from README: {len(added)}")
+            unit_conv_df = pd.concat(
+                [unit_conv_df, _records_to_df(added, UNIT_CONVERSIONS_COLUMNS)], ignore_index=True
+            )
+            entity_dfs["unit_conversions"] = unit_conv_df
 
     # Derive qty_base when the mapping has no qty_base column.
     if c_l_qbase is None:
