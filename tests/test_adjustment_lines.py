@@ -118,3 +118,56 @@ def test_catalog_short_forms_name_the_lines() -> None:
     assert aliases["cl 9d"] == "Cường lực 9D iPhone"
     # Labels that already are catalog names need no alias column.
     assert catalog_aliases(catalog, "Tên hàng", ["Cường lực 9D iPhone"]) == {}
+
+
+def test_other_spellings_of_the_same_formats() -> None:
+    from datamate.etl.build import _chain_factors, readme_unit_conversions, split_combined_items
+
+    base = {"order_id": "o1", "product_id": None, "unit": "ly", "line_discount": None, "cost_per_unit": None}
+    lines = [
+        {**base, "product_name": "Trà chanh (M) & Trân châu đen (7.000)", "qty": Decimal(1),
+         "qty_base": Decimal(1), "unit_price": 26000, "line_amount": 33000, "line_no": 1},
+        {**base, "product_name": "Topping Trân châu đen", "qty": Decimal(1), "qty_base": Decimal(1),
+         "unit_price": 7000, "line_amount": 7000, "line_no": 2},
+        {**base, "product_name": "Cà phê kem muối (M)", "qty": Decimal(1), "qty_base": Decimal(1),
+         "unit_price": 30000, "line_amount": 30000, "line_no": 3},
+    ]
+    out, split = split_combined_items(lines)
+    assert split == 1 and out[0]["product_name"] == "Trà chanh (M)"
+    rows = [
+        {"product_key": "p", "unit": "vỉ", "base_unit": "viên", "factor": Decimal(12), "_in_unit": None},
+        {"product_key": "p", "unit": "hộp", "base_unit": "viên", "factor": Decimal(15), "_in_unit": "vi"},
+    ]
+    _chain_factors(rows)
+    assert rows[1]["factor"] == 180
+    got = readme_unit_conversions("  - Xi măng PCB40: 1 tấn gồm 20 bao", ["Xi măng PCB40"])
+    assert [(n, u, int(f), b) for n, u, f, b in got] == [("Xi măng PCB40", "tấn", 20, "bao")]
+
+
+def test_addon_money_in_any_format_and_unsplit_cells_are_counted() -> None:
+    from datamate.etl.build import split_combined_items
+
+    base = {"order_id": "o1", "product_id": None, "unit": "ly", "line_discount": None, "cost_per_unit": None}
+    lines = [
+        {**base, "product_name": "Trà chanh (M) + Trân châu đen (7k)", "qty": Decimal(1),
+         "qty_base": Decimal(1), "unit_price": 26000, "line_amount": 33000, "line_no": 1},
+        {**base, "product_name": "Topping Trân châu đen", "qty": Decimal(1), "qty_base": Decimal(1),
+         "unit_price": 7000, "line_amount": 7000, "line_no": 2},
+        {**base, "product_name": "Trà chanh (M)", "qty": Decimal(1), "qty_base": Decimal(1),
+         "unit_price": 26000, "line_amount": 26000, "line_no": 3},
+        # Add-on money the parser cannot read: the cell stays and is reported.
+        {**base, "product_name": "Trà chanh (M) + Trân châu đen (một phần)", "qty": Decimal(1),
+         "qty_base": Decimal(1), "unit_price": 26000, "line_amount": 33000, "line_no": 4},
+    ]
+    unsplit: set[str] = set()
+    out, split = split_combined_items(lines, unsplit)
+    assert split == 1 and out[0]["product_name"] == "Trà chanh (M)" and out[1]["line_amount"] == 7000
+    assert unsplit == {"Trà chanh (M) + Trân châu đen (một phần)"}
+
+
+def test_per_product_answers_are_recognised() -> None:
+    from datamate.systems.pipeline import _per_product
+
+    assert _per_product({"ext_family": "top_products"})
+    assert _per_product({"spec": {"kind": "value", "query": {"filters": {"category": ["trà"]}}}})
+    assert not _per_product({"spec": {"kind": "value", "query": {"filters": {"category": []}}}})

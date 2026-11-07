@@ -130,6 +130,8 @@ class _BusinessBundle:
     # Raw tables, and (table, header, folded values) per column built on first use.
     raw_tables: list[Any] = field(default_factory=list)
     raw_columns: list[tuple[str, str, set[str]]] | None = None
+    # Item plus add-on cells the ETL could not split (per-product answers abstain).
+    unsplit_addon_cells: int = 0
     # DuckDB connections are not thread-safe; engine calls for one shop take turns.
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -179,6 +181,12 @@ class PipelineSystem:
 
     def answer(self, question: Question, workdir: Path) -> tuple[Answer, dict[str, Any]]:
         answer, trace = self._answer(question, workdir)
+        if trace.get("unsplit_addon_cells") and answer.type != "abstain" and _per_product(trace):
+            # Some cells hold an item plus add-ons we could not split: per-product and
+            # per-group numbers would count those cells as products of their own.
+            trace["unsplit_abstain"] = answer.model_dump(mode="json")
+            trace["abstain_reason"] = "unsplit_addon_cells"
+            return Answer.abstain(), trace
         quarantined = trace.get("quarantined") or []
         if answer.type == "unanswerable" and quarantine_hit(answer.reason, quarantined):
             # The shop has that data; only its mapping failed. Not knowing is not "absent".
@@ -219,6 +227,8 @@ class PipelineSystem:
             bundle = self._bundle_for(split, business_id)
             trace["warnings"] = list(bundle.warnings)
             trace["mapping_fingerprint"] = bundle.mapping_fingerprint
+            if bundle.unsplit_addon_cells:
+                trace["unsplit_addon_cells"] = bundle.unsplit_addon_cells
             if bundle.mapping is not None and bundle.mapping.quarantined:
                 trace["quarantined"] = list(bundle.mapping.quarantined)
             trace["rulebook_sha256"] = bundle.rulebook_sha256
@@ -336,6 +346,13 @@ class PipelineSystem:
             return Answer.abstain(), trace
 
         trace["spec"] = parsed.spec.model_dump(mode="json")
+        held = _filter_held_by_term(question.question, parsed.spec, bundle.rule_notes)
+        if held is not None:
+            # A rulebook term holds the filter words ("thu máy cũ"): the question is about
+            # that term, which the metric spec does not express.
+            trace["abstain_reason"] = f"filter_inside_rule_term:{held}"
+            trace["timings"]["total_s"] = round(time.perf_counter() - wall_t0, 6)
+            return Answer.abstain(), trace
         engine_t0 = time.perf_counter()
         try:
             with bundle.lock:
@@ -891,6 +908,7 @@ class PipelineSystem:
             attribute_docs=readme_column_docs(profile.readme_text),
             kind_values=kind_values(raw.tables),
             raw_tables=list(raw.tables),
+            unsplit_addon_cells=int(report.conflicts.get("unsplit_addon_cells", 0)),
         )
         self._by_business[key] = bundle
         return bundle
@@ -972,5 +990,67 @@ def quarantine_hit(reason: str | None, quarantined: list[str]) -> bool:
         if what == item or (field_name and what == field_name):
             return True
         if not field_name and (what == entity or what.startswith(f"{entity}.")):
+            return True
+    return False
+
+
+def _filter_held_by_term(question: str, spec: Any, rule_notes: list[Any]) -> str | None:
+    """The rulebook term name when a category or product filter of the spec is words of
+    that term in the question."""
+    from datamate.query.grounding import filter_inside_term
+
+    names = [str(getattr(row, "name", "")) for row in rule_notes]
+    filters = [getattr(q, "filters", None) for q in _spec_queries(spec)]
+    for flt in filters:
+        if flt is None:
+            continue
+        for value in [*(flt.category or []), *(flt.product or [])]:
+            held = filter_inside_term(question, value, names)
+            if held is not None:
+                return held
+    return None
+
+
+def _spec_queries(spec: Any) -> list[Any]:
+    """Metric queries inside a main spec (value, compare and multi kinds)."""
+    out = []
+    for name in ("query", "a", "b"):
+        part = getattr(spec, name, None)
+        if part is not None:
+            out.append(part)
+    for part in getattr(spec, "queries", None) or []:
+        out.append(part)
+    return out
+
+
+# Families whose numbers depend on which product each line is.
+_PER_PRODUCT_FAMILIES = frozenset(
+    {
+        "qty_sold",
+        "top_products",
+        "unsold_products",
+        "products_in_min_orders",
+        "price_on_date",
+        "price_increase_effect",
+        "unit",
+        "rank",
+    }
+)
+
+
+def _per_product(trace: dict[str, Any]) -> bool:
+    """True when the answer was computed per product or per product group."""
+    if trace.get("ext_family") in _PER_PRODUCT_FAMILIES:
+        return True
+    spec = trace.get("spec")
+    if not isinstance(spec, dict):
+        return False
+    if spec.get("entity") == "product" or spec.get("by") in {"qty_base", "revenue", "gross_profit"}:
+        return True
+    parts = [spec.get(k) for k in ("query", "a", "b") if isinstance(spec.get(k), dict)]
+    parts += [q for q in spec.get("queries") or [] if isinstance(q, dict)]
+    for part in parts:
+        flt = part.get("filters") or {}
+        if flt.get("product") or flt.get("category"):
             return True
     return False

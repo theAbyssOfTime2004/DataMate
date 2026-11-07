@@ -186,3 +186,39 @@ class QuestionText:
 
     def has_unsupported_attribute(self) -> bool:
         return any(self.has_phrase(phrase) for phrase in _UNSUPPORTED_ATTRIBUTES)
+
+
+def filter_inside_term(question: str, value: str, term_names: list[str]) -> str | None:
+    """The rulebook term that holds a filter value in this question, or None.
+
+    "tiền thu máy cũ của khách": the words "máy cũ" belong to the rulebook term "Thu máy
+    cũ" (trade-in money), so "máy cũ" there is not the product group. A term matches when
+    its words appear in order with at most one other word between them.
+    """
+    words = fold(question).split()
+    wanted = fold(value)
+    if not wanted:
+        return None
+    for name in term_names:
+        term = fold(name).split()
+        if len(term) < 2 or f" {wanted} " not in f" {' '.join(term)} ":
+            continue
+        if any(_in_order(words, start, term) for start in range(len(words))):
+            return name
+    return None
+
+
+def _in_order(words: list[str], start: int, term: list[str], max_skipped: int = 1) -> bool:
+    """`term` begins at `start` and its words follow in order, skipping at most one word."""
+    if words[start] != term[0]:
+        return False
+    pos, skipped = start, 0
+    for part in term[1:]:
+        nxt = pos + 1
+        while nxt < len(words) and words[nxt] != part and skipped < max_skipped:
+            nxt += 1
+            skipped += 1
+        if nxt >= len(words) or words[nxt] != part:
+            return False
+        pos = nxt
+    return True

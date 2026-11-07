@@ -550,16 +550,22 @@ def _build_unit_conversions(
 def _chain_factors(rows: list[dict[str, Any]]) -> None:
     """"1 hộp = 15 vỉ" with "1 vỉ = 12 viên": a factor written in another unit of the same
     product is turned into base units (15 x 12 = 180 viên)."""
+    def unit_key(value: Any) -> str | None:
+        from datamate.query.grounding import fold
+
+        text = fold(str(value)) if value is not None else ""
+        return text or None
+
     by_unit: dict[tuple[Any, str], dict[str, Any]] = {}
     for row in rows:
-        unit = normalize_label(row.get("unit"))
+        unit = unit_key(row.get("unit"))
         if row.get("product_key") is not None and unit is not None:
             by_unit[(row["product_key"], unit)] = row
 
     def in_base(row: dict[str, Any], depth: int = 0) -> Decimal | None:
         factor = row.get("factor")
-        through = normalize_label(row.get("_in_unit"))
-        if factor is None or through is None or through == normalize_label(row.get("base_unit")):
+        through = unit_key(row.get("_in_unit"))
+        if factor is None or through is None or through == unit_key(row.get("base_unit")):
             return factor
         step = by_unit.get((row.get("product_key"), through))
         if step is None or step is row or depth > 3:
@@ -710,10 +716,32 @@ def number_columns(cells: list[tuple[str, int, str, str]]) -> list[dict[str, Any
 
 # "Trà sữa (M) + 2 Trân châu đen (14.000đ)": an item and add-ons in one cell, each add-on
 # with its portion count (1 when not written) and its money in brackets.
-_ADDON = re.compile(r"^(?:(\d+)\s+)?(.+?)\s*\(\s*([\d.,]+)\s*(?:đ|d|vnd|vnđ)?\s*\)$", re.IGNORECASE)
+_ADDON_SEP = re.compile(r"\s+(?:\+|&|kèm|thêm|với)\s+", re.IGNORECASE)
+# Money in the brackets in any way the shop writes money ("7.000đ", "7k", "7 nghìn").
+_ADDON = re.compile(r"^(?:(\d+)\s+)?(.+?)\s*\(\s*([^()]*\d[^()]*?)\s*\)$", re.IGNORECASE)
 
 
-def split_combined_items(lines: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+def _looks_combined(name: str) -> bool:
+    """An item name followed by add-ons, each with its money in brackets."""
+    parts = _ADDON_SEP.split(name)
+    return len(parts) > 1 and all(_ADDON.match(part.strip()) for part in parts[1:])
+
+
+def _looks_like_addon_cell(name: str, sold_alone: dict[str, str]) -> bool:
+    """A name that starts with a product the shop sells, then a joiner and more words
+    with brackets: an item plus add-ons, whether or not it can be split."""
+    from datamate.query.grounding import fold
+
+    for match in re.finditer(r"\s+(?:\+|&|kèm|thêm|với|,|/)\s+", name, re.IGNORECASE):
+        head, rest = name[: match.start()], name[match.end():]
+        if "(" in rest and fold(head) in sold_alone:
+            return True
+    return False
+
+
+def split_combined_items(
+    lines: list[dict[str, Any]], unsplit: set[str] | None = None
+) -> tuple[list[dict[str, Any]], int]:
     """Split cells that name an item plus add-ons ("A + 2 B (14.000đ)") into lines.
 
     An add-on becomes a line of its own only when the shop also sells it on lines of its
@@ -727,16 +755,21 @@ def split_combined_items(lines: list[dict[str, Any]]) -> tuple[list[dict[str, An
         return " ".join(_fold_product_name(name).split()) if _fold_product_name(name) else ""
 
     sold_alone = {key(str(line["product_name"])): str(line["product_name"])
-                  for line in lines if line.get("product_name") and " + " not in str(line["product_name"])}
+                  for line in lines if line.get("product_name") and not _looks_combined(str(line["product_name"]))}
     out: list[dict[str, Any]] = []
     split = 0
+    from datamate.query.grounding import fold as _fold
+
+    alone_folded = {_fold(v): v for v in sold_alone.values()}
     for line in lines:
         name = line.get("product_name")
         amount = line.get("line_amount")
-        if not name or " + " not in str(name) or amount is None:
+        if not name or not _looks_combined(str(name)) or amount is None:
+            if name and _looks_like_addon_cell(str(name), alone_folded):
+                unsplit.add(str(name))
             out.append(line)
             continue
-        head, *tails = [part.strip() for part in str(name).split(" + ")]
+        head, *tails = [part.strip() for part in _ADDON_SEP.split(str(name))]
         addons: list[tuple[str, Decimal, int]] = []
         for tail in tails:
             match = _ADDON.match(tail)
@@ -751,6 +784,8 @@ def split_combined_items(lines: list[dict[str, Any]]) -> tuple[list[dict[str, An
             addons.append((own, Decimal(match[1] or 1), money))
         rest = Decimal(amount) - sum(Decimal(m) for _n, _q, m in addons)
         if not addons or rest < 0:
+            if _looks_like_addon_cell(str(name), alone_folded):
+                unsplit.add(str(name))
             out.append(line)
             continue
         split += 1
@@ -775,7 +810,9 @@ def split_combined_items(lines: list[dict[str, Any]]) -> tuple[list[dict[str, An
 
 
 _README_CONV = re.compile(
-    r"(?<![\w.,])1\s+([^\W\d][\w ]{0,20}?)\s*=\s*(\d+(?:[.,]\d+)?)\s+([^\W\d]\w*)", re.UNICODE
+    r"(?<![\w.,])1\s+([^\W\d][\w ]{0,20}?)\s*(?:=|:|\s(?:gồm|gom|có|co|bằng|bang|là|la)\s)\s*"
+    r"(\d+(?:[.,]\d+)?)\s*([^\W\d]\w*)",
+    re.UNICODE | re.IGNORECASE,
 )
 
 
@@ -1294,9 +1331,13 @@ def build_canonical(raw: BusinessRaw, mapping: Mapping) -> CanonicalData:
                     pl["product_name"] = pl["product_id"]
                     pl["product_id"] = None
 
-    parsed_lines, split_cells = split_combined_items(parsed_lines)
+    unsplit_cells: set[str] = set()
+    parsed_lines, split_cells = split_combined_items(parsed_lines, unsplit_cells)
     if split_cells:
         notes.append(f"cells naming an item plus add-ons split into lines: {split_cells}")
+    if unsplit_cells:
+        notes.append(f"item plus add-on cells left unsplit: {sorted(unsplit_cells)[:5]}")
+        conflicts["unsplit_addon_cells"] = len(unsplit_cells)
 
     # Step (g): product_key and sequential line_no per order
     line_seq_counter: Counter[str] = Counter()
