@@ -73,8 +73,8 @@ class QtySoldQuery(BaseModel):
         has_unit = self.base_unit is not None and self.base_unit != ""
         if has_product and has_unit:
             raise ValueError("qty_sold needs exactly one of product or base_unit")
-        if not has_product and not has_unit and not self.size:
-            raise ValueError("qty_sold needs a product, a base_unit or a size")
+        if not has_product and not has_unit and not self.size and not self.category:
+            raise ValueError("qty_sold needs a product, a base_unit, a size or a category")
         return self
 
 

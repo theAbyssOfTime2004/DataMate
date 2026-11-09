@@ -69,7 +69,7 @@ def describe_ext_spec(
         return "family: none (no product metric)"
     if isinstance(spec, QtySoldQuery):
         return _lines(
-            _measure_qty(spec.base_unit if spec.product is None else product_unit),
+            _measure_qty(spec.base_unit or product_unit),
             _products_line(product=spec.product, category=spec.category, base_unit=spec.base_unit),
             _size_line(spec.size, size_word),
             _common_unrestricted(),
@@ -306,7 +306,7 @@ def describe_ext_spec(
             f'product: "{spec.product}"',
             "source: lots minus sale_lots up to as-of",
             f"as-of: end of {day}",
-            "output: one lot id",
+            "output: that lot's expiry date",
         )
     if isinstance(spec, IngredientRevenueQuery):
         if len(ingredient_parts(spec.active_ingredient)) > 1:

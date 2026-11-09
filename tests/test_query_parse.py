@@ -623,3 +623,20 @@ def test_drug_attributes_and_sign_thresholds_are_out_of_scope() -> None:
         )
         assert result.reason == "out_of_scope", question
         assert client.sent == []
+
+
+def test_this_month_against_last_month_uses_the_same_days() -> None:
+    compared = _convert(
+        _parsed(
+            kind="compare",
+            periods=[{"kind": "month_this"}, {"kind": "month_last"}],
+            compare_kind="explicit",
+            op="pct_change",
+        )
+    )
+    assert isinstance(compared, CompareQuery)
+    assert isinstance(compared.b.period, RangeExpr)
+    assert (compared.b.period.start, compared.b.period.end) == (
+        datetime.date(2026, 7, 1),
+        datetime.date(2026, 7, 19),
+    )

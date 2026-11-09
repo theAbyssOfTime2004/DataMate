@@ -201,6 +201,17 @@ def _compare(
                 "compare cannot set both a relative compare_kind and filters_b; to compare "
                 "two filters over one period, set compare_kind null and give one period"
             )
+    if (
+        compare_kind == "explicit"
+        and len(periods) == 2
+        and getattr(periods[0], "kind", None) == "month_this"
+        and getattr(periods[1], "kind", None) == "month_last"
+        and filters_b is None
+    ):
+        # "Tháng này so với (cùng kỳ) tháng trước": the rulebook compares the same number
+        # of days of last month, which is the previous_period baseline.
+        compare_kind = "previous_period"
+        periods = [periods[0]]
     if compare_kind == "explicit":
         _expect_count(periods, 2, "explicit compare")
         period_a: PeriodExpr = periods[0]

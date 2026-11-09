@@ -41,9 +41,13 @@ def _default_enabled_families() -> list[str]:
         "top_employee",
         "employee_revenue",
         "delivery_count",
-        # Off until dev shows >= 90% (no dev question reached them yet; lot remaining also
-        # needs purchase-line lots and returns): out_of_stock_count, lots_expiring,
-        # nearest_expiry_lot, net_profit, orders_min_deliveries (no train question).
+        # 2026-11-07, the 17 train questions of these four (dev+poc 9, val 8): 10 right,
+        # 0 wrong, 7 abstain (nearest_expiry_lot now answers the expiry date).
+        "out_of_stock_count",
+        "lots_expiring",
+        "nearest_expiry_lot",
+        "net_profit",
+        # Off: orders_min_deliveries (no train question to measure).
     ]
 
 
@@ -144,12 +148,31 @@ class Settings(BaseSettings):
     # rewritten in plain Vietnamese (datamate.parse.plain). Numbers and product names
     # must survive the rewrite. Off: train abstains dev 16/16, val 12 right + 1 wrong
     # ("bữa qua" rewritten as "vừa qua"); the rewrite can change a period.
+    # Undo telex typing slips ("ddown" -> "don") in words that are not syllables.
+    untelex: bool = True
     plain_retry: bool = False
     # A question on a customer attribute (gender, street, group) whose value is in no
     # raw cell and that no column records (model p below the max) is unanswerable.
     # Train abstains: 7 fired, 7 right (dev 6, val 1).
     missing_attribute_check: bool = True
     missing_attribute_max_p: float = 0.2
+    # Last fallback: a question still abstained for a parse or coverage reason goes to an
+    # agent that queries the shop's DuckDB (read-only SQL, rulebook rows, resolved dates).
+    # Two runs with different prompt layouts must give the same answer. Off until train
+    # abstains (dev, then val/holdout) show no new wrongs.
+    agent_fallback: bool = False
+    agent_reasons: list[str] = Field(
+        default_factory=lambda: [
+            "out_of_scope",
+            "ext_verify_low",
+            "parse_error",
+            "disagreement",
+            "engine_abstain",
+            "rank_verify_low",
+        ]
+    )
+    agent_max_steps: int = 8
+    agent_budget_tokens: int = 13000
     missing_group_check: bool = True
     missing_group_kinds: int = 50
     defined_term_threshold: float = 0.9

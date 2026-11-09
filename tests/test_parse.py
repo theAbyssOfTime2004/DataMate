@@ -223,3 +223,22 @@ def test_spell_month_abbrev_keeps_weekdays() -> None:
     assert spell_month_abbrev("ngày 12-3-2026") == "ngày 12-3-2026"
     for text in ("T2 tuần này bán bao nhiêu", "thứ 3 bán", "thu 2 ban", "th3.5 kg", "T4 2025"):
         assert spell_month_abbrev(text) == text
+
+
+def test_spell_day_words() -> None:
+    from datamate.parse.text import spell_day_words
+
+    assert spell_day_words("bua qua cua hang ban duoc may don") == "hôm qua cua hang ban duoc may don"
+    assert spell_day_words("Bữa nay tiệm có bao nhiêu đơn") == "hôm nay tiệm có bao nhiêu đơn"
+    assert spell_day_words("hqua bán được mấy lon, hnay thì sao") == "hôm qua bán được mấy lon, hôm nay thì sao"
+    for text in ("bữa ăn qua loa", "nhà hàng hôm qua", "buổi qua"):
+        assert spell_day_words(text) == text
+
+
+def test_untelex_leaves_syllables_names_and_shop_words() -> None:
+    from datamate.parse.text import untelex
+
+    assert untelex("bữa qua có tổng cộng bao nhiu ddown") == "bữa qua có tổng cộng bao nhiu don"
+    assert untelex("tieenf nhập hàng thangs này") == "tien nhập hàng thang này"
+    assert untelex("Bia Tiger thùng, check total order") == "Bia Tiger thùng, check total order"
+    assert untelex("còn mấy bình gas", keep={"gas"}) == "còn mấy bình gas"

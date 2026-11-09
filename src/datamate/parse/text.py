@@ -50,6 +50,51 @@ def spell_month_abbrev(text: str) -> str:
     return _DASH_MONTH_YEAR.sub(dash, text)
 
 
+# "bữa qua", "bua qua", "hqua": hôm qua; "bữa nay", "hnay": hôm nay.
+_DAY_WORDS = (
+    (re.compile(r"(?<![\w])(?:b[uưữửứừự]a|bủa)\s+qua(?![\w])|(?<![\w])hqua(?![\w])", re.IGNORECASE), "hôm qua"),
+    (re.compile(r"(?<![\w])(?:b[uưữửứừự]a|bủa)\s+nay(?![\w])|(?<![\w])hnay(?![\w])", re.IGNORECASE), "hôm nay"),
+)
+
+
+def spell_day_words(text: str) -> str:
+    """Write the regional and short day words ("bữa qua", "hqua", "hnay") as
+    "hôm qua" / "hôm nay"."""
+    for pattern, plain in _DAY_WORDS:
+        text = pattern.sub(plain, text)
+    return text
+
+
+# Telex typing left as letters ("ddown", "tieenf", "thangs"): the marks become plain
+# letters and the tone letter goes, giving the unaccented word ("don", "tien", "thang").
+_ONSET = "(?:ngh|ng|nh|ch|gh|gi|kh|ph|qu|th|tr|[bcdghklmnpqrstvx])?"
+_NUCLEUS = (
+    "(?:uye|uya|uay|uoi|uou|oai|oay|oao|oeo|ieu|yeu|ai|ao|au|ay|eo|eu|ia|ie|iu|oa|oe|oi|ua|ue|ui|uo|"
+    "uy|ye|a|e|i|o|u|y)"
+)
+_SYLLABLE = re.compile(rf"^{_ONSET}{_NUCLEUS}(?:ch|ng|nh|[cmnpt])?$")
+_TELEX_MARKS = (("dd", "d"), ("aa", "a"), ("aw", "a"), ("ee", "e"), ("oo", "o"), ("ow", "o"), ("uw", "u"))
+_WORD = re.compile(r"(?<![\w])[a-z]+(?![\w])")
+
+
+def _untelex(word: str) -> str:
+    if _SYLLABLE.match(word):
+        return word
+    plain = word
+    for marked, letter in _TELEX_MARKS:
+        plain = plain.replace(marked, letter)
+    if plain[-1:] in "sfrxj" and len(plain) > 1:
+        plain = plain[:-1]
+    return plain if plain != word and _SYLLABLE.match(plain) else word
+
+
+def untelex(text: str, keep: frozenset[str] | set[str] = frozenset()) -> str:
+    """Undo telex typing slips in lowercase words that are not Vietnamese syllables
+    ("ddown" -> "don", "cuwar" -> "cua"). Words with capitals and words in `keep` (the
+    shop's own product words, "gas", "nee") stay."""
+    return _WORD.sub(lambda m: m[0] if m[0] in keep else _untelex(m[0]), text)
+
+
 def ingredient_parts(raw: str) -> list[str]:
     """Active ingredients of one drug, in written order: "A + B", "A, B" and "A và B"
     all name the same combination."""

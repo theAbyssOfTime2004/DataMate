@@ -29,7 +29,7 @@ from datamate.metrics.ext_families import product_base_unit
 from datamate.metrics.rank import answer_rank
 from datamate.metrics.units import answer_unit
 from datamate.parse.plain import plain_question
-from datamate.parse.text import expand_short_years, spell_month_abbrev
+from datamate.parse.text import expand_short_years, spell_day_words, spell_month_abbrev, untelex
 from datamate.query.attributes import describe_attr, parse_attr_question, readme_column_docs
 from datamate.query.context import ShopContext, load_shop_context
 from datamate.query.defined_terms import (
@@ -132,6 +132,15 @@ class _BusinessBundle:
     raw_columns: list[tuple[str, str, set[str]]] | None = None
     # Item plus add-on cells the ETL could not split (per-product answers abstain).
     unsplit_addon_cells: int = 0
+    readme_text: str | None = None
+
+    @property
+    def product_words(self) -> frozenset[str]:
+        """Lowercase words of the shop's product names (kept as typed by untelex)."""
+        import re as _re
+
+        names = self.context.product_names if self.context is not None else []
+        return frozenset(w for n in names for w in _re.findall(r"[a-z]+", n.casefold()))
     # DuckDB connections are not thread-safe; engine calls for one shop take turns.
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -210,7 +219,7 @@ class PipelineSystem:
             "sql": [],
         }
         wall_t0 = time.perf_counter()
-        written = spell_month_abbrev(expand_short_years(question.question))
+        written = spell_day_words(spell_month_abbrev(expand_short_years(question.question)))
         if written != question.question:
             trace["question_rewritten"] = written
             question = question.model_copy(update={"question": written})
@@ -225,6 +234,11 @@ class PipelineSystem:
                     trace["timings"]["total_s"] = round(time.perf_counter() - wall_t0, 6)
                     return Answer.unanswerable("asks for an opinion"), trace
             bundle = self._bundle_for(split, business_id)
+            if settings.untelex and bundle.context is not None:
+                plain = untelex(question.question, bundle.product_words)
+                if plain != question.question:
+                    trace["question_rewritten"] = plain
+                    question = question.model_copy(update={"question": plain})
             trace["warnings"] = list(bundle.warnings)
             trace["mapping_fingerprint"] = bundle.mapping_fingerprint
             if bundle.unsplit_addon_cells:
@@ -298,6 +312,8 @@ class PipelineSystem:
                     trace["unanswerable_reason"] = answer.reason
             if answer.type == "abstain" and settings.missing_attribute_check:
                 answer = self._missing_attribute(question, bundle, answer, trace)
+            if answer.type == "abstain" and settings.agent_fallback:
+                answer = self._answer_via_agent(question, bundle, trace)
             return answer, trace
         except LLMUnavailable as exc:
             # Infrastructure, not the system's judgement. Nothing is cached for the shop,
@@ -310,6 +326,49 @@ class PipelineSystem:
             trace["abstain_reason"] = f"{type(exc).__name__}: {exc}"
             trace["timings"]["total_s"] = round(time.perf_counter() - wall_t0, 6)
             return Answer.abstain(), trace
+
+    def _answer_via_agent(
+        self, question: Question, bundle: _BusinessBundle, trace: dict[str, Any]
+    ) -> Answer:
+        """Agent fallback for parse / coverage abstains; the abstain stays otherwise."""
+        reason = str(trace.get("abstain_reason") or "")
+        if bundle.connection is None or not any(
+            reason == r or reason.startswith(r + ":") for r in settings.agent_reasons
+        ):
+            return Answer.abstain()
+        from datamate.agent import AgentContext, answer_with_agent
+
+        ctx = AgentContext(
+            connection=bundle.connection,
+            rules=bundle.rules,
+            calendar=bundle.calendar,
+            rule_rows=list(bundle.rule_notes),
+            readme=bundle.readme_text,
+            raw_tables=list(bundle.raw_tables),
+        )
+        t0 = time.perf_counter()
+        try:
+            answer, agent_trace = answer_with_agent(
+                question.question,
+                question.as_of_date,
+                ctx,
+                self.client,
+                max_steps=settings.agent_max_steps,
+                budget_tokens=settings.agent_budget_tokens,
+            )
+        except LLMUnavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 — the pipeline's abstain stands
+            trace["agent_error"] = f"{type(exc).__name__}: {exc}"
+            return Answer.abstain()
+        trace["timings"]["agent_s"] = round(time.perf_counter() - t0, 6)
+        trace["agent"] = agent_trace
+        if answer.type != "abstain":
+            trace["agent_from"] = reason
+            trace["abstain_reason"] = None
+            if answer.type == "unanswerable":
+                trace["unanswerable_reason"] = answer.reason
+        return answer
 
     def _parse_and_answer(
         self,
@@ -444,6 +503,11 @@ class PipelineSystem:
             "debt_collected",
             "customer_debt_flow",
         }
+        if family == "qty_sold" and not product and not getattr(ext.spec, "base_unit", None):
+            with bundle.lock:
+                product_unit = selection_unit(
+                    bundle.engine, getattr(ext.spec, "size", None), getattr(ext.spec, "category", None)
+                )
         if product or family in {"customers_min_orders", "top_customers"} | _debt_families:
             with bundle.lock:
                 if product:
@@ -909,6 +973,7 @@ class PipelineSystem:
             kind_values=kind_values(raw.tables),
             raw_tables=list(raw.tables),
             unsplit_addon_cells=int(report.conflicts.get("unsplit_addon_cells", 0)),
+            readme_text=profile.readme_text,
         )
         self._by_business[key] = bundle
         return bundle
@@ -1054,3 +1119,24 @@ def _per_product(trace: dict[str, Any]) -> bool:
         if flt.get("product") or flt.get("category"):
             return True
     return False
+
+
+def selection_unit(engine: Any, size: str | None, category: str | None) -> str | None:
+    """The one unit the lines of a size and/or product group are sold in ("ly",
+    "chiếc"), or None when they differ or nothing selects lines."""
+    from datamate.query.sizes import name_has_size
+
+    if not size and not category:
+        return None
+    rows = engine.con.execute(
+        "SELECT DISTINCT l.product_name, l.unit, p.category FROM order_lines l "
+        "LEFT JOIN products p ON p.product_key = l.product_key WHERE l.product_name IS NOT NULL"
+    ).fetchall()
+    units = {
+        str(unit)
+        for name, unit, group in rows
+        if unit is not None
+        and (not size or name_has_size(str(name), size))
+        and (not category or (group is not None and str(group).casefold() == category.casefold()))
+    }
+    return units.pop() if len(units) == 1 else None

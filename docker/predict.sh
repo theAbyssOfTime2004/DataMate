@@ -7,9 +7,12 @@ DATA_DIR="${DATAMATE_DATA_DIR:-/data}"
 OUT_DIR="${DATAMATE_OUT_DIR:-/result}"
 MODEL_DIR="${DATAMATE_MODEL_DIR:-/models/Qwen3-14B-FP8}"
 SERVED_NAME="${LLM_MODEL:-qwen3-14b}"
-WORKERS="${DATAMATE_WORKERS:-8}"
+WORKERS="${DATAMATE_WORKERS:-16}"
 TIME_BUDGET_S="${DATAMATE_TIME_BUDGET_S:-18900}"
 TP_SIZE="${DATAMATE_TP_SIZE:-1}"  # 14B FP8 fits one 32 GB card; tp=1 needs no NCCL or big /dev/shm
+# One model copy per GPU (data parallel): 2 x 5090 answer twice as many calls at once.
+# Each copy computes the same way as a single-GPU server. 1 = use one GPU only.
+DP_SIZE="${DATAMATE_DP_SIZE:-1}"
 GPU_UTIL="${DATAMATE_GPU_UTIL:-0.90}"
 MAX_SEQS="${DATAMATE_MAX_NUM_SEQS:-16}"
 VLLM_PORT="${DATAMATE_VLLM_PORT:-8000}"
@@ -25,6 +28,8 @@ export LLM_BASE_URL="http://127.0.0.1:${VLLM_PORT}/v1"
 export LLM_MODEL="${SERVED_NAME}"
 export LLM_API_KEY="${LLM_API_KEY:-EMPTY}"
 export LLM_DISABLE_THINKING="${LLM_DISABLE_THINKING:-true}"
+# Same as the development .env (thinking retries can take minutes).
+export LLM_TIMEOUT_S="${LLM_TIMEOUT_S:-300}"
 
 write_all_abstain() {
   DATAMATE_DATA_DIR="${DATA_DIR}" DATAMATE_OUT_DIR="${OUT_DIR}" python3 - <<'PY'
@@ -74,12 +79,13 @@ if [[ ! -d "${MODEL_DIR}" ]]; then
   exit 0
 fi
 
-echo "Starting vLLM (${SERVED_NAME}) on 127.0.0.1:${VLLM_PORT} tp=${TP_SIZE} ..."
+echo "Starting vLLM (${SERVED_NAME}) on 127.0.0.1:${VLLM_PORT} tp=${TP_SIZE} dp=${DP_SIZE} workers=${WORKERS} ..."
 vllm serve "${MODEL_DIR}" \
   --served-model-name "${SERVED_NAME}" \
   --host 127.0.0.1 \
   --port "${VLLM_PORT}" \
   --tensor-parallel-size "${TP_SIZE}" \
+  --data-parallel-size "${DP_SIZE}" \
   --max-model-len 16384 \
   --gpu-memory-utilization "${GPU_UTIL}" \
   --max-num-seqs "${MAX_SEQS}" \

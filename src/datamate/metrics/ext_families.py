@@ -135,8 +135,9 @@ def _qty_sold(engine: MetricEngine, spec: QtySoldQuery, as_of: datetime.date) ->
         keys = _require_product_keys(engine, spec.product)
         where, params = _apply_product_filter(where, params, keys, spec.product)
     elif spec.base_unit is None:
-        # Size only ("mấy ly size M, tất cả các món"): the products must share one unit.
-        assert spec.size is not None
+        # A size or a group only ("mấy ly size M", "mấy chiếc máy cũ"): the products
+        # must share one unit.
+        assert spec.size is not None or spec.category is not None
         if _ext_recorded(engine, "products", "base_unit"):
             units = engine.con.execute(
                 "SELECT COUNT(DISTINCT p.base_unit), COUNT(*) - COUNT(p.base_unit) "

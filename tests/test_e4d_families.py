@@ -323,7 +323,7 @@ def test_lots_partly_sold_and_nearest(tmp_path: Path) -> None:
     nearest = engine.answer_ext(
         NearestExpiryLotQuery(product="Amox", date=day), AS_OF
     )
-    assert nearest.answer == "L1"
+    assert (nearest.type, nearest.answer) == ("date", "2026-07-10")  # lot L1
 
 
 def test_drugs_margin_employee(tmp_path: Path) -> None:

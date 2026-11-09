@@ -547,9 +547,10 @@ def _nearest_expiry_lot(
         """,
         [*sorted(keys), day],
     ).fetchall()
-    for lid, _exp in rows:
+    # The answer is the lot's expiry date (the questions ask "hạn dùng ngày nào").
+    for lid, exp in rows:
         if remaining.get(str(lid), Decimal(0)) > 0:
-            return Answer(type="string", answer=str(lid))
+            return Answer(type="date", answer=exp.isoformat())
     raise _Abstain()
 
 

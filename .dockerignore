@@ -1,0 +1,11 @@
+# Only src, evals, rules, docker/ and the weights go into the image.
+.git
+.venv
+.env
+cache
+runs
+dist
+tests
+docs
+**/__pycache__
+**/*.pyc
