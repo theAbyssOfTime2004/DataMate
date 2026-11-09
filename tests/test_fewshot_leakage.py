@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from datamate.agent.judge import JUDGE_FEW_SHOTS
 from datamate.config import settings
 from datamate.parse.plain import PLAIN_FEW_SHOTS
 from datamate.query.attributes import ATTR_FEW_SHOT_SETS
@@ -70,6 +71,7 @@ def test_few_shot_questions_stay_below_the_train_similarity_cutoff() -> None:
     questions += [text for text, _group in MISSING_GROUP_FEW_SHOTS]
     questions += [text for pair in PLAIN_FEW_SHOTS for text in pair]
     questions += [text for text, _attribute, _value in ASK_FEW_SHOTS]
+    questions += [ex.question for ex in JUDGE_FEW_SHOTS]
     for question in questions:
         left = _normalise(question)
         closest = max(SequenceMatcher(None, left, right).ratio() for right in references)
@@ -105,6 +107,7 @@ def test_invented_term_definitions_do_not_echo_the_rulebooks() -> None:
         *(f"{ex.term} {ex.definition}" for ex in RANKING_ROW_FEW_SHOTS),
         *(f"{ex.term} {ex.definition}" for ex in UNIT_ROW_FEW_SHOTS),
         *(f"{ex.term} {ex.definition}" for group in RANK_FEW_SHOT_SETS for ex in group),
+        *(ex.rule for ex in JUDGE_FEW_SHOTS),
     ]
     for bit in bits:
         left = _normalise(bit)

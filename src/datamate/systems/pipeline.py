@@ -352,9 +352,11 @@ class PipelineSystem:
                 question.question,
                 question.as_of_date,
                 ctx,
-                self.client,
+                ThinkingClient(self.client) if settings.agent_thinking else self.client,
                 max_steps=settings.agent_max_steps,
                 budget_tokens=settings.agent_budget_tokens,
+                judge_threshold=settings.agent_judge_threshold,
+                allow_unanswerable=settings.agent_unanswerable,
             )
         except LLMUnavailable:
             raise

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import re
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -17,10 +18,12 @@ from typing import Any
 import duckdb
 
 from datamate.agent.tools import (
+    _STRING,
     AgentDB,
     SqlRejected,
     SqlResult,
     date_lines,
+    cited_rule,
     find_rule,
     plain_value,
     render_result,
@@ -55,7 +58,9 @@ database (described below). Work step by step; each turn output ONE JSON action:
 - "sql": run one read-only SELECT (DuckDB SQL) in "sql"; you get the first rows back.
 - "rule": read the full text of one rulebook row; put its name in "rule".
 - "answer": put in "sql" the SELECT whose result IS the answer, in "answer_type" its type,
-  in "rule" the name of the rulebook row that defines what the question asks.
+  in "rule" the name of the rulebook row that defines what the question asks. The answer
+  SQL is ONE self-contained query that computes the answer from the tables (use WITH or
+  subqueries); never paste numbers, keys or names copied from earlier results.
 - "unanswerable": the shop's records hold nothing that could answer it (say why in "reason").
 - "abstain": you are not sure.
 Keep "thought" to one or two sentences. Unused fields are "" (answer_type "none").
@@ -270,10 +275,25 @@ def _final(db: AgentDB, out: dict[str, Any], ctx: AgentContext) -> tuple[Answer 
     answer_type = str(out.get("answer_type") or "")
     if answer_type not in ANSWER_TYPES:
         return None, "Give answer_type (number, percent, date, boolean, string, list, table)."
-    if find_rule(str(out.get("rule") or ""), ctx.rule_rows) is None:
-        return None, "Name the rulebook row that defines what the question asks in \"rule\"."
+    if cited_rule(str(out.get("rule") or ""), ctx.rule_rows) is None:
+        return None, (
+            "Put in \"rule\" the exact name of the rulebook row that defines what the "
+            "question asks (one of the listed row names)."
+        )
+    sql = str(out.get("sql") or "")
+    if _RAW.search(sql):
+        # Raw cells are text ("55.000đ", "25k", Excel serial dates): a CAST on them is
+        # silently wrong. Raw sheets are for looking around; answers use the tables.
+        return None, (
+            "Answer from the database tables, not raw_N sheets (raw cells are unparsed text)."
+        )
+    if not _reads_a_table(sql):
+        return None, (
+            "The answer SQL must compute the answer from the tables in one query "
+            "(WITH / subqueries), not restate values."
+        )
     try:
-        result = db.run(str(out.get("sql") or ""))
+        result = db.run(sql)
     except SqlRejected as exc:
         return None, f"Rejected: {exc}."
     except duckdb.Error as exc:
@@ -282,6 +302,17 @@ def _final(db: AgentDB, out: dict[str, Any], ctx: AgentContext) -> tuple[Answer 
         return to_answer(answer_type, result, ctx.rules), ""
     except ValueError as exc:
         return None, f"The answer SQL result does not fit {answer_type}: {exc}.\n" + render_result(result, 5)
+
+
+_FROM = re.compile(r"\bfrom\s+[a-z_\"(]", re.IGNORECASE)
+
+
+_RAW = re.compile(r"\braw_\d+\b", re.IGNORECASE)
+
+
+def _reads_a_table(sql: str) -> bool:
+    """The query reads at least one table or view (not only literals)."""
+    return bool(_FROM.search(_STRING.sub("''", sql)))
 
 
 def same_answer(a: Answer, b: Answer) -> bool:
@@ -305,27 +336,61 @@ def _norm(value: Any) -> Any:
     return value
 
 
+def _usable(answer: Answer, allow_unanswerable: bool) -> bool:
+    """An answer the gate may accept: not abstain, not a bare zero or empty list, and
+    "unanswerable" only when allowed (the agent concludes it too easily from a bad lookup)."""
+    if answer.type == "abstain":
+        return False
+    if answer.type == "unanswerable":
+        return allow_unanswerable
+    if answer.type in {"number", "percent"} and answer.answer == 0:
+        return False
+    if answer.type in {"list", "table"} and not answer.answer:
+        return False
+    return True
+
+
+def _result_text(answer: Answer) -> str:
+    return json.dumps(answer.answer, ensure_ascii=False)
+
+
 def answer_with_agent(
     question: str,
     as_of: datetime.date,
     ctx: AgentContext,
     client: Any,
+    *,
+    judge_threshold: float | None = 0.9,
+    allow_unanswerable: bool = False,
     **kwargs: Any,
 ) -> tuple[Answer, dict[str, Any]]:
-    """Two runs (prompt layouts 0 and 1); their common answer, else abstain. The second
-    run is skipped when the first one abstains."""
+    """Two runs (prompt layouts 0 and 1) must give the same usable answer, and a yes/no
+    judge must accept each run's SQL against its cited rule row; else abstain. The second
+    run is skipped when the first one is not usable."""
+    from datamate.agent.judge import judge_probability
+
     runs = [run_agent(question, as_of, ctx, client, 0, **kwargs)]
-    if runs[0].answer.type != "abstain":
+    if _usable(runs[0].answer, allow_unanswerable):
         runs.append(run_agent(question, as_of, ctx, client, 1, **kwargs))
-    trace = {
+    trace: dict[str, Any] = {
         "runs": [
             {"stop": r.stop, "answer": r.answer.model_dump(mode="json"), "sql": r.sql, "rule": r.rule, "steps": r.steps}
             for r in runs
         ]
     }
     first = runs[0].answer
-    if len(runs) == 2 and first.type != "abstain" and same_answer(first, runs[1].answer):
-        trace["agreed"] = True
-        return first, trace
-    trace["agreed"] = False
-    return Answer.abstain(), trace
+    trace["agreed"] = len(runs) == 2 and same_answer(first, runs[1].answer)
+    if not trace["agreed"]:
+        return Answer.abstain(), trace
+    if judge_threshold is not None and first.type != "unanswerable":
+        probs = []
+        for run in runs:
+            row = cited_rule(run.rule or "", ctx.rule_rows)
+            rule = f"{row.name}: {row.text}" if row else (run.rule or "")
+            probs.append(
+                judge_probability(question, as_of, rule, run.sql or "", _result_text(run.answer), client)
+            )
+        trace["judge_p"] = [round(p, 4) for p in probs]
+        if min(probs) < judge_threshold:
+            return Answer.abstain(), trace
+    return first, trace

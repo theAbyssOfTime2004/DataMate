@@ -14,6 +14,9 @@
 set -euo pipefail
 
 : "${VLLM_API_KEY:?type the LLM_API_KEY of your local .env: read -rs VLLM_API_KEY && export VLLM_API_KEY}"
+# A stray key press before the paste (arrow keys send ESC [ B) would become part of the key.
+VLLM_API_KEY="$(printf '%s' "${VLLM_API_KEY}" | sed -E 's/\x1b\[[0-9;]*[A-Za-z~]//g' | tr -cd '[:graph:]')"
+export VLLM_API_KEY
 MODEL_DIR="${MODEL_DIR:-/models/Qwen3-14B-FP8}"
 GPUS="$(nvidia-smi -L | wc -l)"
 DP_SIZE="${DP_SIZE:-${GPUS}}"
@@ -63,6 +66,11 @@ for _ in $(seq 1 120); do
 done
 curl -sf http://127.0.0.1:8000/health >/dev/null || { tail -n 40 "${LOG_DIR}/vllm.log"; exit 1; }
 
+if [[ "${KEEP_TUNNEL:-0}" == 1 ]] && pgrep -f "cloudflared tunnel" >/dev/null; then
+  echo "Tunnel kept:"
+  grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "${LOG_DIR}/tunnel.log" | head -n 1
+  exit 0
+fi
 if [[ ! -x /root/cloudflared ]]; then
   curl -sL -o /root/cloudflared \
     https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64

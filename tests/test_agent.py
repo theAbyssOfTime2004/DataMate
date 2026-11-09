@@ -173,15 +173,15 @@ def test_answer_with_agent_needs_agreement(con):
     b = "SELECT COUNT(*) FROM orders"
     rule = "Đơn tính vào doanh thu"
     agree = _ScriptClient([[_act("answer", sql=a, rule=rule, answer_type="number")]] * 2)
-    answer, trace = answer_with_agent("q", AS_OF, _ctx(con), agree)
+    answer, trace = answer_with_agent("q", AS_OF, _ctx(con), agree, judge_threshold=None)
     assert answer == Answer(type="number", answer=2) and trace["agreed"]
     differ = _ScriptClient([[_act("answer", sql=a, rule=rule, answer_type="number")],
                             [_act("answer", sql=b, rule=rule, answer_type="number")]])
-    answer, trace = answer_with_agent("q", AS_OF, _ctx(con), differ)
+    answer, trace = answer_with_agent("q", AS_OF, _ctx(con), differ, judge_threshold=None)
     assert answer.type == "abstain" and not trace["agreed"]
     # A first run that abstains skips the second.
     quiet = _ScriptClient([[_act("abstain")]])
-    answer, trace = answer_with_agent("q", AS_OF, _ctx(con), quiet)
+    answer, trace = answer_with_agent("q", AS_OF, _ctx(con), quiet, judge_threshold=None)
     assert answer.type == "abstain" and len(trace["runs"]) == 1
 
 
@@ -190,3 +190,79 @@ def test_run_agent_stops_at_max_steps(con):
     run = run_agent("q", AS_OF, _ctx(con), client, 0, max_steps=3)
     assert run.stop == "max_steps" and run.answer.type == "abstain"
     assert json.loads(client.seen[-1][-2]["content"])["action"] == "sql"
+
+
+class _JudgedClient(_ScriptClient):
+    def __init__(self, scripts, p_yes):
+        super().__init__(scripts)
+        self.p_yes = p_yes
+        self.judged = 0
+
+    def chat_choice_probs(self, messages, choices):
+        self.judged += 1
+        assert "Cited rule: Đơn tính vào doanh thu" in messages[-1]["content"]
+        return {"yes": self.p_yes, "no": 1 - self.p_yes}
+
+
+def test_judge_gates_agreed_answers(con):
+    a = "SELECT COUNT(*) FROM sales_orders"
+    script = [[_act("answer", sql=a, rule="Đơn tính vào doanh thu", answer_type="number")]] * 2
+    low = _JudgedClient(script, 0.6)
+    answer, trace = answer_with_agent("q", AS_OF, _ctx(con), low)
+    assert answer.type == "abstain" and trace["judge_p"] == [0.6, 0.6]
+    high = _JudgedClient(script, 0.95)
+    answer, _ = answer_with_agent("q", AS_OF, _ctx(con), high)
+    assert answer == Answer(type="number", answer=2) and high.judged == 2
+
+
+def test_gate_drops_zero_and_unanswerable(con):
+    zero = "SELECT COUNT(*) FROM sales_orders WHERE order_date = DATE '2020-01-01'"
+    rule = "Đơn tính vào doanh thu"
+    client = _ScriptClient([[_act("answer", sql=zero, rule=rule, answer_type="number")]])
+    answer, trace = answer_with_agent("q", AS_OF, _ctx(con), client, judge_threshold=None)
+    assert answer.type == "abstain" and len(trace["runs"]) == 1
+    client = _ScriptClient([[_act("unanswerable", reason="no column")]])
+    answer, _ = answer_with_agent("q", AS_OF, _ctx(con), client, judge_threshold=None)
+    assert answer.type == "abstain"
+    client = _ScriptClient([[_act("unanswerable", reason="x")], [_act("unanswerable", reason="y")]])
+    answer, _ = answer_with_agent("q", AS_OF, _ctx(con), client, judge_threshold=None, allow_unanswerable=True)
+    assert answer.type == "unanswerable"
+
+
+def test_answer_sql_must_read_a_table(con):
+    rule = "Đơn tính vào doanh thu"
+    client = _ScriptClient([[
+        _act("answer", sql="SELECT 2", rule=rule, answer_type="number"),
+        _act("answer", sql="SELECT COUNT(*) FROM sales_orders", rule=rule, answer_type="number"),
+    ]])
+    run = run_agent("q", AS_OF, _ctx(con), client, 0)
+    assert run.answer == Answer(type="number", answer=2)
+    assert "compute the answer from the tables" in client.seen[1][-1]["content"]
+
+
+def test_cited_rule_needs_the_exact_name():
+    from datamate.agent.tools import cited_rule
+
+    assert cited_rule("Đêm phòng", ROWS) is ROWS[1]
+    assert cited_rule("dem phong: ngay tra phong tru ngay nhan phong", ROWS) is ROWS[1]
+    assert cited_rule("Đêm", ROWS) is None  # find_rule would guess a row; a citation may not
+    assert cited_rule("Đêm phòng khách", ROWS) is None
+
+
+def test_quoted_identifiers_are_not_keywords():
+    assert check_sql('SELECT "Ghi chú set" FROM orders')
+    with pytest.raises(SqlRejected):
+        check_sql('SELECT 1 FROM orders; SET x = 1')
+
+
+def test_answer_may_not_read_raw_sheets(con):
+    rule = "Đơn tính vào doanh thu"
+    client = _ScriptClient([[
+        _act("answer", sql="SELECT COUNT(*) FROM raw_1", rule=rule, answer_type="number"),
+        _act("answer", sql="SELECT COUNT(*) FROM sales_orders", rule="Đơn tính", answer_type="number"),
+        _act("abstain"),
+    ]])
+    run = run_agent("q", AS_OF, _ctx(con), client, 0)
+    assert run.answer.type == "abstain"
+    assert "not raw_N sheets" in client.seen[1][-1]["content"]
+    assert "exact name" in client.seen[2][-1]["content"]

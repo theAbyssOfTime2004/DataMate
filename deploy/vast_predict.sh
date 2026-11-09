@@ -23,7 +23,7 @@ fi
 
 # Same install as the Dockerfile: dependencies once per box, the package itself every
 # time (a newly uploaded bundle replaces the installed code).
-if ! python3 -c "import datamate" 2>/dev/null; then
+if ! python3 -m pip show datamate >/dev/null 2>&1; then
   (cd "${REPO}" && python3 -m pip install --no-cache-dir -c docker/constraints.txt .)
 else
   (cd "${REPO}" && python3 -m pip install --no-cache-dir --no-deps --force-reinstall .)
@@ -37,6 +37,8 @@ sleep 5
 
 mkdir -p "${OUT_DIR}"
 export DATAMATE_PROJECT_ROOT="${REPO}"
+# As in the image (PYTHONPATH=/app): predict checks the submission with evals/.
+export PYTHONPATH="${REPO}"
 export DATAMATE_DATA_DIR="${DATA_DIR}"
 export DATAMATE_OUT_DIR="${OUT_DIR}"
 export DATAMATE_MODEL_DIR="${MODEL_DIR}"

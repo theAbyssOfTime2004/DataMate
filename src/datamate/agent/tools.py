@@ -45,6 +45,8 @@ _FORBIDDEN = re.compile(
 )
 _COMMENT = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
 _STRING = re.compile(r"'(?:[^']|'')*'")
+# Quoted identifiers ("Ngày đặt", "Ghi chú set"): names, never keywords.
+_QUOTED = re.compile(r'"(?:[^"]|"")*"')
 _MAX_CELL = 60
 
 
@@ -57,7 +59,7 @@ def check_sql(sql: str) -> str:
     text = _COMMENT.sub(" ", sql).strip().rstrip(";").strip()
     if not text:
         raise SqlRejected("empty statement")
-    bare = _STRING.sub("''", text)
+    bare = _QUOTED.sub('""', _STRING.sub("''", text))
     if ";" in bare:
         raise SqlRejected("one statement only")
     if not re.match(r"(?is)^\s*(select|with)\b", bare):
@@ -354,14 +356,28 @@ def _weekday(day: datetime.date) -> str:
 
 
 # ---------- rule rows ----------
-def find_rule(name: str, rows: list[RuleRow]) -> RuleRow | None:
-    """The row whose name matches `name` (accents and case aside), else the closest one."""
+def cited_rule(name: str, rows: list[RuleRow]) -> RuleRow | None:
+    """The row the answer cites: its exact name (accents and case aside), optionally
+    followed by ":" and the row text. No closest-name guess."""
     want = fold(name)
     if not want:
         return None
     for row in rows:
-        if fold(row.name) == want:
+        have = fold(row.name)
+        if want == have or (want.startswith(have + " ") and ":" in name):
             return row
+    return None
+
+
+def find_rule(name: str, rows: list[RuleRow]) -> RuleRow | None:
+    """The row whose name matches `name` (accents and case aside), else the closest one
+    (only for reading a row while exploring)."""
+    exact = cited_rule(name, rows)
+    if exact is not None:
+        return exact
+    want = fold(name)
+    if not want:
+        return None
     words = set(want.split())
     scored = [
         (len(words & set(fold(row.name).split())), -index, row) for index, row in enumerate(rows)

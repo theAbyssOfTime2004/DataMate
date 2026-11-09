@@ -173,6 +173,14 @@ class Settings(BaseSettings):
     )
     agent_max_steps: int = 8
     agent_budget_tokens: int = 13000
+    # Train abstains (2026-11-09, 2 x 5090): with only "two runs agree", dev 11 right / 7
+    # wrong. With the gate (no agent "unanswerable", no bare zero, self-contained answer
+    # SQL, yes/no judge on each run's SQL vs the cited row): dev 3 right / 0 wrong, val 0 / 0,
+    # holdout none reached. Exact row citation and no raw_N in answers added after that run.
+    agent_judge_threshold: float = 0.9
+    agent_unanswerable: bool = False
+    # Qwen3 thinking for the agent's steps (the judge stays a first-token check).
+    agent_thinking: bool = False
     missing_group_check: bool = True
     missing_group_kinds: int = 50
     defined_term_threshold: float = 0.9
