@@ -5,14 +5,16 @@ set -euo pipefail
 
 DATA_DIR="${DATAMATE_DATA_DIR:-/data}"
 OUT_DIR="${DATAMATE_OUT_DIR:-/result}"
-MODEL_DIR="${DATAMATE_MODEL_DIR:-/models/Qwen3-14B-FP8}"
+# /code in the image: this script, src/, models/, rules/, evals/ (organizer layout).
+CODE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODEL_DIR="${DATAMATE_MODEL_DIR:-${CODE_DIR}/models/Qwen3-14B-FP8}"
 SERVED_NAME="${LLM_MODEL:-qwen3-14b}"
 WORKERS="${DATAMATE_WORKERS:-16}"
 TIME_BUDGET_S="${DATAMATE_TIME_BUDGET_S:-18900}"
 TP_SIZE="${DATAMATE_TP_SIZE:-1}"  # 14B FP8 fits one 32 GB card; tp=1 needs no NCCL or big /dev/shm
 # One model copy per GPU (data parallel): 2 x 5090 answer twice as many calls at once.
 # Each copy computes the same way as a single-GPU server. 1 = use one GPU only.
-DP_SIZE="${DATAMATE_DP_SIZE:-1}"
+DP_SIZE="${DATAMATE_DP_SIZE:-2}"
 GPU_UTIL="${DATAMATE_GPU_UTIL:-0.90}"
 MAX_SEQS="${DATAMATE_MAX_NUM_SEQS:-16}"
 VLLM_PORT="${DATAMATE_VLLM_PORT:-8000}"
@@ -30,6 +32,11 @@ export LLM_API_KEY="${LLM_API_KEY:-EMPTY}"
 export LLM_DISABLE_THINKING="${LLM_DISABLE_THINKING:-true}"
 # Same as the development .env (thinking retries can take minutes).
 export LLM_TIMEOUT_S="${LLM_TIMEOUT_S:-300}"
+# Code runs from /code/src (the files the logs reference); evals/ checks the submission.
+export PYTHONPATH="${CODE_DIR}/src:${CODE_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+export DATAMATE_PROJECT_ROOT="${CODE_DIR}"
+# The reference 5090 pair has no P2P (organizer guideline); vLLM then skips custom all-reduce.
+export NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}"
 
 write_all_abstain() {
   DATAMATE_DATA_DIR="${DATA_DIR}" DATAMATE_OUT_DIR="${OUT_DIR}" python3 - <<'PY'

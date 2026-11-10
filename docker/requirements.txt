@@ -1,0 +1,10 @@
+# Inference dependencies on top of the base image (vllm/vllm-openai:v0.32.0 ships vLLM,
+# torch, numpy and pydantic). Same versions as the development venv: file parsing
+# (pandas / openpyxl) and SQL (duckdb) must not change between measured runs and the
+# competition run.
+duckdb==2.0.0
+pandas==3.1.0
+openpyxl==3.1.5
+pyyaml==6.0.3
+httpx==0.28.1
+pydantic-settings==2.16.1

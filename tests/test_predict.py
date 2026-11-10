@@ -113,6 +113,15 @@ def test_predict_writes_one_line_per_question_outside_data(
 
     assert (out_dir / "logs" / "q1.json").is_file()
     assert (out_dir / "logs" / "q2.json").is_file()
+    raw = (out_dir / "logs" / "q1.json").read_text(encoding="utf-8")
+    assert "\n" not in raw.strip()  # one record on one line
+    log = json.loads(raw)
+    # Fields the organizers require in every log record.
+    assert log["id"] == "q1"
+    assert log["answer"] == {"type": "abstain"}
+    assert isinstance(log["elapsed_ms"], int) and log["elapsed_ms"] >= 0
+    assert "thinking" in log and log["thinking"] is None
+    assert {"code", "output"} <= set(log)
     assert (out_dir / "timing.json").is_file()
     assert (out_dir / "work").is_dir()
 

@@ -19,6 +19,7 @@ from typing import Any, TextIO
 from datamate.config import apply_runtime_paths, settings
 from datamate.io.paths import business_dir
 from datamate.io.questions import Question, load_questions
+from datamate.llm import record
 from datamate.scoring.answer import Answer, to_submission_line
 from datamate.systems.pipeline import LLM_UNAVAILABLE, PipelineSystem
 
@@ -37,6 +38,23 @@ def _append_submission_line(fh: TextIO, question_id: str, answer: Answer) -> Non
         pass
 
 
+def _computation(trace: dict[str, Any], answer: Answer) -> tuple[Any, Any, Any]:
+    """(code, inputs, output) for the log: the SQL or packaged function that produced the
+    answer and its actual inputs. None when nothing was computed (abstain before compute)."""
+    output = None if answer.type == "abstain" else answer.answer
+    agent = trace.get("agent") or {}
+    if trace.get("agent_from") and agent.get("runs"):
+        run = agent["runs"][0]
+        return run.get("sql"), {"rule": run.get("rule"), "runs_agreed": agent.get("agreed")}, output
+    spec = trace.get("spec")
+    if trace.get("sql"):
+        return list(trace["sql"]), {"spec": spec, "resolved_ranges": trace.get("resolved_ranges")}, output
+    if spec is not None:
+        fn = "answer_ext" if trace.get("ext_family") else "answer"
+        return f"src/datamate/metrics/engine.py::MetricEngine.{fn}", {"spec": spec}, output
+    return None, None, output
+
+
 def _write_log(
     logs_dir: Path,
     question: Question,
@@ -44,17 +62,29 @@ def _write_log(
     trace: dict[str, Any],
     elapsed_s: float,
 ) -> None:
+    """One record per question with the fields the organizers require (id, answer,
+    elapsed_ms, thinking, code, output), plus the full trace."""
+    calls = trace.pop("llm_calls", None) or []
+    line = to_submission_line(question.id, answer)
+    code, inputs, output = _computation(trace, answer)
     payload = {
         "id": question.id,
+        "answer": {k: v for k, v in line.items() if k != "id"},
+        "elapsed_ms": max(0, int(round(elapsed_s * 1000))),
+        # Reasoning text of each model call that generated any, verbatim, in call order.
+        "thinking": record.thinking_texts(calls),
+        "code": code,
+        "inputs": inputs,
+        "output": output,
         "business_id": question.business_id,
         "question": question.question,
         "as_of_date": question.as_of_date.isoformat(),
-        "final_answer": to_submission_line(question.id, answer),
-        "elapsed_s": round(elapsed_s, 6),
+        "final_answer": line,
+        "llm_calls": [{"call": c["call"], "cache_hit": c["cache_hit"]} for c in calls],
         "trace": trace,
     }
     (logs_dir / f"{question.id}.json").write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
+        json.dumps(payload, ensure_ascii=False, default=str),  # one record, one line
         encoding="utf-8",
     )
 
@@ -79,7 +109,12 @@ def _answer_one(
     system: PipelineSystem, question: Question, split: str
 ) -> tuple[Question, Answer, dict[str, Any], float]:
     t0 = time.perf_counter()
-    answer, trace = system.answer(question, business_dir(split, question.business_id))
+    record.start()
+    try:
+        answer, trace = system.answer(question, business_dir(split, question.business_id))
+    finally:
+        calls = record.stop()
+    trace["llm_calls"] = calls
     return question, answer, trace, time.perf_counter() - t0
 
 

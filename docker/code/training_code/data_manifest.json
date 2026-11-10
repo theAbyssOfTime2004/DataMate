@@ -1,0 +1,89 @@
+{
+  "training_performed": false,
+  "data_generation_performed": false,
+  "note": "No model was trained or fine-tuned and no training data was generated. The model below is used exactly as released.",
+  "datasets": [],
+  "inference_models": [
+    {
+      "name": "Qwen/Qwen3-14B-FP8",
+      "source": "https://huggingface.co/Qwen/Qwen3-14B-FP8",
+      "revision": "9a283b4a5efbc09ce247e0ae5b02b744739e525a",
+      "first_released": "2025-04-28",
+      "license": "apache-2.0",
+      "parameters": "14.8B (Qwen3-14B)",
+      "local_path": "/code/models/Qwen3-14B-FP8",
+      "files": [
+        {
+          "path": ".gitattributes",
+          "size": 1570,
+          "sha256": null
+        },
+        {
+          "path": "LICENSE",
+          "size": 11343,
+          "sha256": null
+        },
+        {
+          "path": "README.md",
+          "size": 17498,
+          "sha256": null
+        },
+        {
+          "path": "config.json",
+          "size": 896,
+          "sha256": null
+        },
+        {
+          "path": "generation_config.json",
+          "size": 240,
+          "sha256": null
+        },
+        {
+          "path": "merges.txt",
+          "size": 1671853,
+          "sha256": null
+        },
+        {
+          "path": "model-00001-of-00004.safetensors",
+          "size": 4922397616,
+          "sha256": "2c2f93f7639950a7246c54457482696b94aa0e6b1f49d2169f0422f56c1ed370"
+        },
+        {
+          "path": "model-00002-of-00004.safetensors",
+          "size": 4955472248,
+          "sha256": "7831581bc7d03d77707df3ef10b8d90ee1998ee890ea0020b4a62d27079925ba"
+        },
+        {
+          "path": "model-00003-of-00004.safetensors",
+          "size": 4892558664,
+          "sha256": "d57d1788fb339440b12c6917f7f88e18a5cb76e20f0bfacadd9e4e70a49b2a2a"
+        },
+        {
+          "path": "model-00004-of-00004.safetensors",
+          "size": 1555824768,
+          "sha256": "b4bf668aa6f8535dd467a9a3339116b536682b4241972054b783d514cbe84e50"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "size": 62044,
+          "sha256": null
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 11422654,
+          "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size": 9732,
+          "sha256": null
+        },
+        {
+          "path": "vocab.json",
+          "size": 2776833,
+          "sha256": null
+        }
+      ]
+    }
+  ]
+}

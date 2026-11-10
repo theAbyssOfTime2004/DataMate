@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 
 from datamate.config import settings
+from datamate.llm import record
 
 # Wrong key (401/403), or a stopped deployment / unknown model name (404): every later call
 # fails the same way, so it is an outage of the setup, not a bad answer to abstain on.
@@ -220,6 +221,7 @@ class LLMClient:
                 )
             )
             raw = cached["choice_probs"]
+            record.add("choice", None, cache_hit=True)
             return {c: float(raw.get(c, 0.0)) for c in choices}
 
         url = f"{self.base_url}/chat/completions"
@@ -305,6 +307,7 @@ class LLMClient:
             },
         }
         self._write_cache_atomic(key, cache_record)
+        record.add("choice", None, cache_hit=False)
         return probs
 
     def _compute_choice_cache_key(
@@ -360,6 +363,7 @@ class LLMClient:
                     latency_s=latency_s,
                 )
             )
+            record.add(schema_name, cached.get("reasoning"), cache_hit=True)
             return self._coerce_answer(cached["response_json"], schema, required_keys)
 
         url = f"{self.base_url}/chat/completions"
@@ -408,13 +412,15 @@ class LLMClient:
 
         try:
             data = resp.json()
-            content = data["choices"][0]["message"]["content"]
+            message = data["choices"][0]["message"]
+            content = message["content"]
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise LLMError(f"Unexpected completion payload structure: {resp.text}") from exc
 
         if not isinstance(content, str):
             raise LLMError(f"Completion content is not a string: {content!r}")
 
+        reasoning = _reasoning_text(message, content)
         content = _strip_think_blocks(content)
         finish_reason = data["choices"][0].get("finish_reason")
         parsed_obj = _parse_llm_json(
@@ -443,12 +449,14 @@ class LLMClient:
             "request": canonical_req,
             "schema_name": schema_name,
             "response_json": validated,
+            "reasoning": reasoning,
             "usage": {
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
             },
         }
         self._write_cache_atomic(key, cache_record)
+        record.add(schema_name, reasoning, cache_hit=False)
         return validated
 
     def _post_with_timeout_retry(
@@ -622,6 +630,19 @@ def _choice_from_message(content: object, choices: list[str]) -> str | None:
         if isinstance(value, str) and value in choices:
             return value
     return None
+
+
+def _reasoning_text(message: dict[str, Any], content: str) -> str | None:
+    """The reasoning the model generated, verbatim: vLLM's reasoning field (the server
+    runs --reasoning-parser qwen3), else a ``<think>`` block left in the content."""
+    for key in ("reasoning_content", "reasoning"):
+        value = message.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    blocks = _THINK_BLOCK_RE.findall(content)
+    inner = [re.sub(r"(?is)^<think>|</think>$", "", b) for b in blocks]
+    text = "\n".join(part for part in inner if part.strip())
+    return text or None
 
 
 def _strip_think_blocks(content: str) -> str:

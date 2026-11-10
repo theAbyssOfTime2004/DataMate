@@ -1,4 +1,4 @@
-# Only src, evals, rules, docker/ and the weights go into the image.
+# The image takes: src/, rules/, evals/, docker/ (predict.sh, requirements, models, code/).
 .git
 .venv
 .env
@@ -7,5 +7,7 @@ runs
 dist
 tests
 docs
+deploy
 **/__pycache__
 **/*.pyc
+src/*.egg-info
