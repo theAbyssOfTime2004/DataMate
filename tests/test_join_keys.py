@@ -164,3 +164,122 @@ def test_infer_mapping_repairs_a_wrong_line_key_without_asking_again(tmp_path: P
     assert not any(i.severity == "error" for i in res.issues)
     assert any("join key repaired" in i.message for i in res.issues)
     assert len([c for c in fake.calls if c["schema_name"] == "step_b_order_lines"]) == 1
+
+
+def _ok_answers(lines_order_id: str = "Số HĐ") -> dict:
+    orders = {
+        "order_id": "Mã HĐ", "order_date": "Ngày bán", "order_ts": None, "status": "Trạng thái",
+        "customer_id": None, "customer_name": None, "payment_method": None, "channel": None,
+        "employee_id": None, "order_subtotal": "Tổng tiền hàng", "order_discount": None,
+        "shipping_fee": None, "order_payable": None,
+    }
+    lines = {
+        "order_id": lines_order_id, "line_no": None, "product_id": None, "product_name": "Tên món",
+        "qty": "SL", "unit": None, "qty_base": None, "unit_price": "Đơn giá",
+        "line_discount": None, "line_amount": "Thành tiền", "cost_per_unit": None,
+    }
+    return {"orders": orders, "lines": lines}
+
+
+def _roles() -> list[dict]:
+    return [
+        {
+            "tables": [
+                {"table": "ChiTiet.xlsx!Sheet1", "entity": "order_lines"},
+                {"table": "HoaDon.xlsx!Sheet1", "entity": "orders"},
+            ],
+            "orders_source": "own_table",
+        }
+    ]
+
+
+def test_join_error_is_put_on_the_line_step_when_the_orders_key_is_clean(tmp_path: Path) -> None:
+    from datamate.mapping import validate_mapping
+
+    _write_shop(tmp_path)
+    raw = read_business(tmp_path)
+    answers = _ok_answers()
+    fake = FakeClient(
+        {
+            "step_a_table_roles": _roles(),
+            "step_b_order_lines": [answers["lines"]],
+            "step_b_orders": [answers["orders"]],
+            "step_c_status_map": [{"Đã xong": "completed"}],
+            "step_d_customers_returns": [{"walk_in_values": [], "return_rule": "status"}],
+        }
+    )
+    mapping = infer_mapping(raw, profile_business(raw), fake).mapping
+    assert mapping is not None
+    bad_lines = mapping.tables["order_lines"].model_copy(
+        update={"columns": {**mapping.tables["order_lines"].columns, "order_id": "Mã dòng"}}
+    )
+    bad = mapping.model_copy(update={"tables": {**mapping.tables, "order_lines": bad_lines}})
+    issues, _canon = validate_mapping(raw, bad)
+    join = [i for i in issues if i.message.startswith("Join key mismatch")]
+    assert join and join[0].step == "B_order_lines"
+
+
+def test_one_column_for_two_fields_drops_the_optional_one(tmp_path: Path) -> None:
+    _write_shop(tmp_path)
+    raw = read_business(tmp_path)
+    answers = _ok_answers()
+    dup_orders = {**answers["orders"], "order_subtotal": "Tổng tiền hàng", "order_payable": "Tổng tiền hàng"}
+    fake = FakeClient(
+        {
+            "step_a_table_roles": _roles(),
+            "step_b_order_lines": [answers["lines"]],
+            # The re-ask keeps the same duplicate: the optional field is dropped, not the shop.
+            "step_b_orders": [dup_orders, dup_orders],
+            "step_c_status_map": [{"Đã xong": "completed"}],
+            "step_d_customers_returns": [{"walk_in_values": [], "return_rule": "status"}],
+        }
+    )
+    res = infer_mapping(raw, profile_business(raw), fake)
+    assert res.errors == []
+    assert res.mapping is not None
+    cols = res.mapping.tables["orders"].columns
+    assert cols.get("order_subtotal") == "Tổng tiền hàng" and "order_payable" not in cols
+    assert "orders.order_payable" in res.mapping.quarantined
+    assert not any(i.severity == "error" for i in res.issues)
+
+
+def test_more_than_three_walk_in_labels_keeps_the_three_most_frequent(tmp_path: Path) -> None:
+    (tmp_path / "README.md").write_text("# Shop\n", encoding="utf-8")
+    names = ["Khách lẻ"] * 5 + ["Khách vãng lai"] * 4 + ["Lẻ"] * 3 + ["Anh Tuấn"] * 2 + ["Chị Mai"]
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws.append(["Mã HĐ", "Ngày bán", "Khách", "Trạng thái", "Tổng tiền hàng"])
+    for i, name in enumerate(names, start=1):
+        ws.append([f"ORD{i:02d}", "01/08/2026", name, "Đã xong", "30.000đ"])
+    wb.save(tmp_path / "HoaDon.xlsx")
+    wb.close()
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws.append(["Số HĐ", "Tên món", "SL", "Đơn giá", "Thành tiền"])
+    for i in range(1, len(names) + 1):
+        ws.append([f"ORD{i:02d}", "Trà đá", "1", "30.000đ", "30.000đ"])
+    wb.save(tmp_path / "ChiTiet.xlsx")
+    wb.close()
+    raw = read_business(tmp_path)
+    answers = _ok_answers()
+    orders = {**answers["orders"], "customer_name": "Khách"}
+    fake = FakeClient(
+        {
+            "step_a_table_roles": _roles(),
+            "step_b_order_lines": [answers["lines"]],
+            "step_b_orders": [orders],
+            "step_c_status_map": [{"Đã xong": "completed"}],
+            "step_d_customers_returns": [
+                {"walk_in_values": ["Chị Mai", "Lẻ", "Khách vãng lai", "Khách lẻ", "Anh Tuấn"],
+                 "return_rule": "status"}
+            ],
+        }
+    )
+    res = infer_mapping(raw, profile_business(raw), fake)
+    assert res.errors == []
+    assert res.mapping is not None
+    assert res.mapping.walk_in_values == ["Khách lẻ", "Khách vãng lai", "Lẻ"]

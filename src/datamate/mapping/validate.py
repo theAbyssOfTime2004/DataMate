@@ -92,6 +92,28 @@ def cached_canonical(raw: BusinessRaw, mapping: Mapping) -> CanonicalData | None
     return cached[1]
 
 
+_ORDER_PATH = frozenset({"orders", "order_lines"})
+
+
+def _shared_column_drop(entity: str, fields: list[str]) -> str | None:
+    """The field to drop when one raw column is mapped to several fields of an order-path
+    table; None when every one of them is required. A code and a name of the same thing
+    keep the name (questions name customers and products); otherwise the field listed
+    last in the canonical table goes."""
+    from datamate.etl.schema import ORDER_LINES_COLUMNS, ORDERS_COLUMNS
+
+    keep = set(REQUIRED_FIELDS.get(entity, set())) | {"order_id"}
+    optional = [f for f in fields if f not in keep]
+    if not optional:
+        return None
+    for name in optional:
+        if name.endswith("_id") and f"{name[:-3]}_name" in fields:
+            return name
+    order = ORDERS_COLUMNS if entity == "orders" else ORDER_LINES_COLUMNS
+    rank = {f: i for i, f in enumerate(order)}
+    return max(optional, key=lambda f: rank.get(f, len(order)))
+
+
 def _check_line_math_share(canon: CanonicalData) -> float | None:
     df = canon.order_lines
     if df.empty:
@@ -168,11 +190,13 @@ def validate_mapping(
         for raw_col, c_fields in by_raw_col.items():
             if len(c_fields) > 1 and frozenset(c_fields) not in _ALLOWED_SHARED_PAIRS:
                 fields_joined = " and ".join(c_fields)
+                drop = _shared_column_drop(ent, c_fields) if ent in _ORDER_PATH else None
                 issues.append(
                     Issue(
                         step=f"B_{ent}",
                         severity="error",
                         message=f"{fields_joined} both map to {raw_col!r}",
+                        drop_field=f"{ent}.{drop}" if drop else None,
                     )
                 )
 
@@ -365,6 +389,11 @@ def validate_mapping(
         or integ.orphan_line_orders / n_orders > 0.05
     ):
         step_join = "B_orders" if orders_tm.derived_from is None else "B_order_lines"
+        if orders_tm.derived_from is None and not canon.orders.empty:
+            own_ids = canon.orders["order_id"].dropna()
+            if len(own_ids) and own_ids.nunique() >= 0.9 * len(own_ids):
+                # The orders key is a clean one-per-order id: the line key is the suspect.
+                step_join = "B_order_lines"
         issues.append(
             Issue(
                 step=step_join,

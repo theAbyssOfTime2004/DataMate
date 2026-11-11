@@ -1213,6 +1213,11 @@ def infer_mapping(
                 for v in raw_wiv
                 if isinstance(v, str) and not is_id_or_phone_like(v) and v in allowed_cands
             ]
+            if len(walk_in_values) > 3:
+                # Validation allows 3 generic labels; keep the most frequent ones (a real
+                # customer name is rarer than "khách lẻ") instead of failing the shop.
+                rank = {v: i for i, v in enumerate(cand_vals)}
+                walk_in_values = sorted(set(walk_in_values), key=lambda v: rank[v])[:3]
         rr = ans_d.get("return_rule", "status")
         return_rule = "negative_qty" if rr == "negative_qty" else "status"
         return True
