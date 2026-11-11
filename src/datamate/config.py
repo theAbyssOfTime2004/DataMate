@@ -187,6 +187,9 @@ class Settings(BaseSettings):
     rank_verify_threshold: float = 0.9
     # Select ext few-shot examples most similar to the question and include extra coverage.
     ext_few_shot_select: bool = False
+    # Prompt budget for fitting the extension parser's few-shots only (None = the shared
+    # llm_prompt_budget_tokens, which also sizes the mapping and main-parser prompts).
+    ext_prompt_budget_tokens: int | None = None
     # Log a third vote on ext parse disagreements without changing the decision.
     ext_third_vote_log: bool = False
 

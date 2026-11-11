@@ -42,6 +42,14 @@ pkill -f "cloudflared tunnel" 2>/dev/null || true
 sleep 5
 
 mkdir -p "${OUT_DIR}"
+# Comparisons only: start from another run's caches (same box, same model), so calls whose
+# prompt did not change reuse that run's answers and only the changed prompts reach the GPU.
+if [[ -n "${SEED_CACHE_FROM:-}" ]]; then
+  [[ -d "${SEED_CACHE_FROM}/work/cache" ]] || { echo "no cache in ${SEED_CACHE_FROM}" >&2; exit 1; }
+  mkdir -p "${OUT_DIR}/work"
+  cp -a "${SEED_CACHE_FROM}/work/cache" "${OUT_DIR}/work/cache"
+  echo "seeded caches from ${SEED_CACHE_FROM}"
+fi
 # As the image's ENV (the scoring command runs: bash /code/predict.sh).
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 NCCL_P2P_DISABLE=1
 export DATAMATE_DATA_DIR="${DATA_DIR}" DATAMATE_OUT_DIR="${OUT_DIR}"

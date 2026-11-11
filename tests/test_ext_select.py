@@ -305,3 +305,20 @@ def test_attempt_dict_omits_few_shots_kept_when_none() -> None:
     assert "few_shots_kept" not in _attempt_dict(plain)
     with_kept = ParseAttempt(0, {"family": "none"}, None, 2, [0, 3, 5])
     assert _attempt_dict(with_kept)["few_shots_kept"] == [0, 3, 5]
+
+
+def test_ext_budget_overrides_the_shared_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datamate.query.parse import fit_examples
+
+    class _Counter:
+        def count_tokens(self, text: str) -> int:
+            return len(text)
+
+    def build(keep: int) -> list[dict[str, str]]:
+        return [{"role": "user", "content": "x" * 100}] * keep
+
+    monkeypatch.setattr(settings, "llm_prompt_budget_tokens", 250)
+    _messages, dropped = fit_examples(10, build, _Counter())
+    assert dropped == 8  # 2 messages of ~105 characters fit in 250
+    _messages, dropped = fit_examples(10, build, _Counter(), budget=600)
+    assert dropped == 5

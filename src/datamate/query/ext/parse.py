@@ -111,6 +111,7 @@ def _fit_messages(
         total,
         lambda keep: build_ext_messages(question, as_of, ctx, few_shot_set, example_limit=keep),
         client,
+        budget=settings.ext_prompt_budget_tokens,
     )
     kept: list[int] | None = None
     if settings.ext_few_shot_select:
@@ -148,6 +149,7 @@ def _run_third_vote(
                 list(reversed(ranked_examples[: max(keep, 0)])),
             ),
             client,
+            budget=settings.ext_prompt_budget_tokens,
         )
         third_attempts: list[ParseAttempt] = []
         status, spec = _vote(

@@ -102,15 +102,17 @@ def fit_examples(
     total: int,
     build: Callable[[int], list[dict[str, str]]],
     client: Any,
+    budget: int | None = None,
 ) -> tuple[list[dict[str, str]], int]:
     """Messages with the most leading few-shots that fit the prompt budget, and how many
     were dropped. More examples never make a prompt shorter, so a binary search finds the
     same cut as dropping one at a time, with a few token counts instead of one per example
-    (each count is a server round trip)."""
+    (each count is a server round trip). `budget` overrides settings.llm_prompt_budget_tokens."""
+    limit = settings.llm_prompt_budget_tokens if budget is None else budget
 
     def fits(keep: int) -> bool:
         tokens = client.count_tokens(_prompt_text(build(keep)))
-        return keep == 0 or tokens <= settings.llm_prompt_budget_tokens
+        return keep == 0 or tokens <= limit
 
     if fits(total):
         return build(total), 0
