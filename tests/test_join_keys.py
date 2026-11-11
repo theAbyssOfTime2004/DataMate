@@ -1,0 +1,166 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import openpyxl
+import pandas as pd
+
+from datamate.io.profile import profile_business
+from datamate.io.raw import read_business
+from datamate.mapping import infer_mapping
+from datamate.mapping.join_keys import find_join_fix, join_ok
+
+from tests.test_mapping_infer import FakeClient
+
+ORDER_IDS = [f"HD{i:03d}" for i in range(1, 21)]
+
+
+def _orders() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "Mã HĐ": ORDER_IDS,
+            "Mã KH": [f"KH{i % 4}" for i in range(20)],  # repeats: not an id
+            "Giờ": [f"2026-01-01 08:{i:02d}" for i in range(20)],  # distinct, but no line uses it
+        }
+    )
+
+
+def _lines() -> pd.DataFrame:
+    ids = [oid for oid in ORDER_IDS for _ in range(2)]
+    return pd.DataFrame(
+        {
+            "Mã dòng": [f"L{i:03d}" for i in range(len(ids))],  # one per line
+            "Số HĐ": ids,
+            "SL": ["1"] * len(ids),
+        }
+    )
+
+
+def test_wrong_line_key_is_replaced_and_the_orders_key_kept() -> None:
+    fix = find_join_fix(_orders(), _lines(), "Mã HĐ", "Mã dòng")
+    assert fix is not None
+    assert (fix.orders_column, fix.lines_column) == ("Mã HĐ", "Số HĐ")
+    assert fix.orders_without_lines == 0 and fix.orphan_line_orders == 0
+
+
+def test_wrong_orders_key_is_replaced_and_the_line_key_kept() -> None:
+    fix = find_join_fix(_orders(), _lines(), "Giờ", "Số HĐ")
+    assert fix is not None
+    assert (fix.orders_column, fix.lines_column) == ("Mã HĐ", "Số HĐ")
+
+
+def test_both_keys_wrong_finds_the_pair() -> None:
+    fix = find_join_fix(_orders(), _lines(), "Mã KH", "SL")
+    assert fix is not None
+    assert (fix.orders_column, fix.lines_column) == ("Mã HĐ", "Số HĐ")
+
+
+def test_ids_are_compared_as_the_etl_reads_them() -> None:
+    lines = _lines()
+    lines["Số HĐ"] = [f"  {v} " for v in lines["Số HĐ"]]  # padded cells
+    assert join_ok(_orders(), "Mã HĐ", lines, "Số HĐ")
+
+
+def test_no_pair_that_joins_gives_none() -> None:
+    lines = _lines().drop(columns=["Số HĐ"])
+    assert find_join_fix(_orders(), lines, "Mã HĐ", "Mã dòng") is None
+
+
+def test_two_different_keys_that_join_equally_well_are_ambiguous() -> None:
+    lines = _lines()
+    # Two candidate line columns, each missing a different single order (5% each).
+    lines["Số HĐ"] = [v if v != "HD001" else "HD002" for v in lines["Số HĐ"]]
+    lines["Mã chứng từ"] = [v if v != "HD003" else "HD004" for v in _lines()["Số HĐ"]]
+    assert find_join_fix(_orders(), lines, "Mã HĐ", "Mã dòng") is None
+
+
+def test_a_key_copied_to_a_second_column_is_not_ambiguous() -> None:
+    lines = _lines()
+    lines["Mã HĐ (bản sao)"] = lines["Số HĐ"]
+    fix = find_join_fix(_orders(), lines, "Mã HĐ", "Mã dòng")
+    assert fix is not None and fix.orders_column == "Mã HĐ"
+    assert fix.lines_column in {"Số HĐ", "Mã HĐ (bản sao)"}
+
+
+def _write_shop(tmp_path: Path) -> None:
+    (tmp_path / "README.md").write_text("# Shop\n", encoding="utf-8")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws.append(["Mã HĐ", "Ngày bán", "Trạng thái", "Tổng tiền hàng"])
+    ws.append(["ORD01", "01/08/2026", "Đã xong", "110.000đ"])
+    ws.append(["ORD02", "02/08/2026", "Đã xong", "50.000đ"])
+    ws.append(["ORD03", "03/08/2026", "Đã xong", "30.000đ"])
+    wb.save(tmp_path / "HoaDon.xlsx")
+    wb.close()
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws.append(["Mã dòng", "Số HĐ", "Tên món", "SL", "Đơn giá", "Thành tiền"])
+    ws.append(["D1", "ORD01", "Cà phê sữa", "2", "30.000đ", "60.000đ"])
+    ws.append(["D2", "ORD01", "Bánh ngọt", "1", "50.000đ", "50.000đ"])
+    ws.append(["D3", "ORD02", "Trà đào", "1", "50.000đ", "50.000đ"])
+    ws.append(["D4", "ORD03", "Trà đá", "1", "30.000đ", "30.000đ"])
+    wb.save(tmp_path / "ChiTiet.xlsx")
+    wb.close()
+
+
+def test_infer_mapping_repairs_a_wrong_line_key_without_asking_again(tmp_path: Path) -> None:
+    _write_shop(tmp_path)
+    raw = read_business(tmp_path)
+    profile = profile_business(raw)
+    orders = {
+        "order_id": "Mã HĐ",
+        "order_date": "Ngày bán",
+        "order_ts": None,
+        "status": "Trạng thái",
+        "customer_id": None,
+        "customer_name": None,
+        "payment_method": None,
+        "channel": None,
+        "employee_id": None,
+        "order_subtotal": "Tổng tiền hàng",
+        "order_discount": None,
+        "shipping_fee": None,
+        "order_payable": None,
+    }
+    lines = {
+        "order_id": "Mã dòng",  # wrong: a per-line id, not the order id
+        "line_no": None,
+        "product_id": None,
+        "product_name": "Tên món",
+        "qty": "SL",
+        "unit": None,
+        "qty_base": None,
+        "unit_price": "Đơn giá",
+        "line_discount": None,
+        "line_amount": "Thành tiền",
+        "cost_per_unit": None,
+    }
+    fake = FakeClient(
+        {
+            "step_a_table_roles": [
+                {
+                    "tables": [
+                        {"table": "ChiTiet.xlsx!Sheet1", "entity": "order_lines"},
+                        {"table": "HoaDon.xlsx!Sheet1", "entity": "orders"},
+                    ],
+                    "orders_source": "own_table",
+                }
+            ],
+            # One answer each: a re-ask would find no scripted answer and fail the test.
+            "step_b_order_lines": [lines],
+            "step_b_orders": [orders],
+            "step_c_status_map": [{"Đã xong": "completed"}],
+            "step_d_customers_returns": [{"walk_in_values": [], "return_rule": "status"}],
+        }
+    )
+    res = infer_mapping(raw, profile, fake)
+    assert res.errors == []
+    assert res.mapping is not None
+    assert res.mapping.tables["order_lines"].columns["order_id"] == "Số HĐ"
+    assert not any(i.severity == "error" for i in res.issues)
+    assert any("join key repaired" in i.message for i in res.issues)
+    assert len([c for c in fake.calls if c["schema_name"] == "step_b_order_lines"]) == 1

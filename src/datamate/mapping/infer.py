@@ -29,6 +29,7 @@ from datamate.mapping.model import (
     SourceSpec,
     TableMapping,
 )
+from datamate.mapping.join_keys import find_join_fix
 from datamate.mapping.validate import Issue, is_id_or_phone_like, validate_mapping
 from datamate.parse import parse_date, parse_qty
 
@@ -1253,7 +1254,73 @@ def infer_mapping(
     )
 
     issues, canon = validate_mapping(raw, mapping)
-    dropped_notes: list[Issue] = list(early_warnings)
+
+    def _join_key_broken(cur: list[Issue]) -> bool:
+        return any(
+            iss.severity == "error" and iss.message.startswith("Join key mismatch") for iss in cur
+        )
+
+    def _repair_join_key() -> Issue | None:
+        """Pick the order id columns from the data when the chosen ones do not join."""
+        if orders_source == "order_lines":
+            return None
+        orders_name = chosen_tables.get("orders")
+        lines_name = chosen_tables.get("order_lines")
+        if orders_name not in raw_by_name or lines_name not in raw_by_name:
+            return None
+        ord_cols = entity_columns.setdefault("orders", {})
+        line_cols = entity_columns.setdefault("order_lines", {})
+        old_o, old_l = ord_cols.get("order_id"), line_cols.get("order_id")
+        fix = find_join_fix(
+            raw_by_name[orders_name].df, raw_by_name[lines_name].df, old_o, old_l
+        )
+        if fix is None or (fix.orders_column, fix.lines_column) == (old_o, old_l):
+            return None
+        # A column that already holds another field of that table is not reassigned.
+        for cols, new_col, old_col in ((ord_cols, fix.orders_column, old_o), (line_cols, fix.lines_column, old_l)):
+            if new_col != old_col and any(
+                col == new_col for field_name, col in cols.items() if field_name != "order_id"
+            ):
+                return None
+        ord_cols["order_id"] = fix.orders_column
+        line_cols["order_id"] = fix.lines_column
+        return Issue(
+            step="B_order_lines",
+            severity="warning",
+            message=(
+                "join key repaired from the data: "
+                f"orders.order_id {old_o!r} -> {fix.orders_column!r}, "
+                f"order_lines.order_id {old_l!r} -> {fix.lines_column!r} "
+                f"(unmatched {fix.orders_without_lines:.1%} / {fix.orphan_line_orders:.1%})"
+            ),
+        )
+
+    def _revalidate_order_path() -> tuple[Mapping, list[Issue], Any]:
+        order_tables = {
+            ent: tname for ent, tname in chosen_tables.items() if ent not in _SIMPLE_ENTITY_SET
+        }
+        rebuilt = _assemble_mapping(
+            profile=profile,
+            raw_by_name=raw_by_name,
+            chosen_tables=order_tables,
+            orders_source=orders_source,
+            entity_columns=entity_columns,
+            status_map=status_map,
+            walk_in_values=walk_in_values,
+            return_rule=return_rule,
+            purchase_status_map={},
+        )
+        found, built = validate_mapping(raw, rebuilt)
+        return rebuilt, found, built
+
+    join_notes: list[Issue] = []
+    if _join_key_broken(issues):
+        note = _repair_join_key()
+        if note is not None:
+            join_notes.append(note)
+            mapping, issues, canon = _revalidate_order_path()
+
+    dropped_notes: list[Issue] = [*early_warnings, *join_notes]
     retried_drops: set[str] = set()
     # Fields and entities the shop has but whose mapping failed the checks: questions
     # on them abstain instead of being called unanswerable.
@@ -1427,6 +1494,14 @@ def infer_mapping(
         )
         fresh_issues, canon = validate_mapping(raw, mapping)
         issues = [*dropped_notes, *fresh_issues]
+
+    # The re-ask may keep or bring back a key that does not join: search the data again.
+    if _join_key_broken(issues):
+        note = _repair_join_key()
+        if note is not None:
+            dropped_notes.append(note)
+            mapping, fresh_issues, canon = _revalidate_order_path()
+            issues = [*dropped_notes, *fresh_issues]
 
     leftover: list[Issue] = []
     seen_leftover: set[str] = set()
