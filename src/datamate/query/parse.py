@@ -32,6 +32,7 @@ class ParseAttempt:
     raw_json: dict[str, Any] | None
     error: str | None
     few_shots_dropped: int = 0
+    few_shots_kept: list[int] | None = None
 
 
 @dataclass

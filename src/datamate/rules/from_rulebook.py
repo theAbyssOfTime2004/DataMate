@@ -86,6 +86,23 @@ class RulebookConfig:
         )
 
 
+_SHIFT_WORDS = {"morning": ("morning", "sang"), "afternoon": ("afternoon", "chieu")}
+
+
+def canonical_shift_names(value: dict[str, Any]) -> dict[str, Any]:
+    """Shift keys as the query spec names them ("ca sáng" -> "morning", "Ca chiều" ->
+    "afternoon"); other keys stay as written."""
+    out: dict[str, Any] = {}
+    for key, span in value.items():
+        bare = "".join(
+            ch for ch in unicodedata.normalize("NFD", str(key).casefold()) if not unicodedata.combining(ch)
+        )
+        words = set(bare.replace("_", " ").split())
+        name = next((n for n, keys in _SHIFT_WORDS.items() if words & set(keys)), str(key))
+        out.setdefault(name, span)
+    return out
+
+
 def _nfc(text: str) -> str:
     return unicodedata.normalize("NFC", text)
 
@@ -345,8 +362,9 @@ def build_rulebook_config(
             if knob.id == "shifts":
                 if not isinstance(value, dict):
                     raise TypeError("shifts must be an object")
-                # Keep JSON form [HH:MM:SS, HH:MM:SS] for model_validate.
-                trial["shifts"] = value
+                # Keep JSON form [HH:MM:SS, HH:MM:SS] for model_validate. The parser names
+                # shifts "morning" / "afternoon"; a model may key them in Vietnamese.
+                trial["shifts"] = canonical_shift_names(value)
             elif knob.id in _UNION_LIST_KNOBS and isinstance(value, list):
                 merged = list(trial[knob.id])
                 seen = {_nfc(str(v)).casefold() for v in merged}

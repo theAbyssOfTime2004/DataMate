@@ -476,6 +476,8 @@ class PipelineSystem:
         trace["timings"]["ext_parse_s"] = round(time.perf_counter() - ext_t0, 6)
         trace["timings"]["parse_s"] = round(time.perf_counter() - parse_t0, 6)
         trace["ext_parse_attempts"] = [_attempt_dict(item) for item in ext.attempts]
+        if ext.third_vote is not None:
+            trace["ext_third_vote"] = ext.third_vote
         if ext.spec is None:
             trace["ext_family"] = None
             if settings.enable_plan_path and (ext.reason or "out_of_scope") == "out_of_scope":
@@ -991,12 +993,15 @@ def _split_and_business(workdir: Path) -> tuple[str, str]:
 
 
 def _attempt_dict(attempt: ParseAttempt) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "few_shot_set": attempt.few_shot_set,
         "raw_json": attempt.raw_json,
         "error": attempt.error,
         "few_shots_dropped": attempt.few_shots_dropped,
     }
+    if attempt.few_shots_kept is not None:
+        out["few_shots_kept"] = attempt.few_shots_kept
+    return out
 
 
 def _metric_queries(spec: QuerySpec) -> list[MetricQuery]:
@@ -1085,8 +1090,7 @@ def _spec_queries(spec: Any) -> list[Any]:
         part = getattr(spec, name, None)
         if part is not None:
             out.append(part)
-    for part in getattr(spec, "queries", None) or []:
-        out.append(part)
+    out.extend(getattr(spec, "queries", None) or [])
     return out
 
 

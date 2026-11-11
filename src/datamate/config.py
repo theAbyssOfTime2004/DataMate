@@ -185,6 +185,10 @@ class Settings(BaseSettings):
     missing_group_kinds: int = 50
     defined_term_threshold: float = 0.9
     rank_verify_threshold: float = 0.9
+    # Select ext few-shot examples most similar to the question and include extra coverage.
+    ext_few_shot_select: bool = False
+    # Log a third vote on ext parse disagreements without changing the decision.
+    ext_third_vote_log: bool = False
 
     @field_validator("cache_dir", "runs_dir", "rules_override_path", mode="after")
     @classmethod

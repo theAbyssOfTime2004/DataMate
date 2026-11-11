@@ -9,7 +9,9 @@ from typing import Any
 
 from datamate.config import settings
 from datamate.query.context import ShopContext
+from datamate.query.ext.select import rank_examples
 from datamate.query.ext.spec import EVENT_FAMILIES
+from datamate.query.grounding import fold
 from datamate.query.parse_schema import PERIOD_FIELDS
 
 _WEEKDAYS = ("Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật")
@@ -22,6 +24,13 @@ _EXAMPLE_PRODUCTS = [
     "Cà phê sữa (L)",
 ]
 _EXAMPLE_UNITS = ["hộp", "gói", "chai", "ly"]
+
+EXT_EXAMPLE_MASK_WORDS: frozenset[str] = frozenset(
+    word
+    for name in (*_EXAMPLE_PRODUCTS, "An Bình")
+    for word in fold(name).split()
+    if len(word) >= 2
+)
 
 EXAMPLE_CONTEXT = ShopContext(
     payment_methods=["Tiền mặt"],
@@ -561,25 +570,228 @@ EXT_FEW_SHOT_SETS: tuple[tuple[ExtFewShot, ...], ...] = (
     ),
 )
 
+EXT_FEW_SHOT_EXTRA: tuple[tuple[ExtFewShot, ...], ...] = (
+    (
+        _ex(
+            "Don gia mua vao trung binh moi chai Nuoc cam ep thang 5/2024 o An Binh",
+            _ASOF,
+            family="avg_purchase_cost",
+            product="Nước cam ép",
+            period=_period("month", month=5, year=2024),
+        ),
+        _ex(
+            "Trong thang 6/2024 anh Minh Quan ghi so them bao nhieu va da thanh toan lai bao nhieu o An Binh",
+            _ASOF,
+            family="customer_debt_flow",
+            customer="Minh Quan",
+            period=_period("month", month=6, year=2024),
+        ),
+        _ex(
+            "Thang 6/2024 cua hang An Binh co bao nhieu hom ban thu duoc >= 2100000 dong",
+            _ASOF,
+            family="days_min_revenue",
+            x=2100000,
+            op=">=",
+            period=_period("month", month=6, year=2024),
+        ),
+        _ex(
+            "Quy 1/2024 khach mua chiu o An Binh lam tang cong no them bao nhieu tien",
+            _ASOF,
+            family="debt_added",
+            period=_period("quarter", q=1, year=2024),
+        ),
+        _ex(
+            "Chia du no cua An Binh theo cac moc 0-15, 16-45, tren 45 ngay tinh toi cuoi ngay 01/08/2024",
+            _ASOF,
+            family="debt_aging",
+            date=_period("day", date="2024-08-01"),
+            buckets=[[0, 15], [16, 45], [46, None]],
+        ),
+        _ex(
+            "Suot thang Nam 2024 o An Binh, cac khoan khach gom tra cho don cu cong lai ra may",
+            _ASOF,
+            family="debt_collected",
+            period=_period("month", month=5, year=2024),
+        ),
+        _ex(
+            "Tinh toi cuoi hom nay khach con thieu An Binh tat ca bao nhieu tien",
+            _ASOF,
+            family="debt_total",
+            date=_period("today"),
+        ),
+        _ex(
+            "Thang 6/2024 nhan vien ma NV12 ban hang dem ve cho An Binh bao nhieu doanh thu",
+            _ASOF,
+            family="employee_revenue",
+            employee="NV12",
+            period=_period("month", month=6, year=2024),
+        ),
+        _ex(
+            "Quy 1/2024 tiem An Binh dat loi nhuan gop bao nhieu tien",
+            _ASOF,
+            family="gross_profit",
+            period=_period("quarter", q=1, year=2024),
+        ),
+        _ex(
+            "Quy 2/2024 tiem An Binh thu duoc bao nhieu tien tu thuoc chua hoat chat Ibuprofen",
+            _ASOF,
+            family="ingredient_revenue",
+            active_ingredient="Ibuprofen",
+            period=_period("quarter", q=2, year=2024),
+        ),
+        _ex(
+            "Tinh tu ngay 01/08/2024, liet ke ma lo con ton sap het han trong 15 ngay ke tiep tai An Binh",
+            _ASOF,
+            family="lots_expiring",
+            n_days=15,
+            output="list",
+            date=_period("day", date="2024-08-01"),
+        ),
+        _ex(
+            "Xet den ngay hom qua, lo Banh quy bo con hang nao sap cham han dung som nhat o An Binh",
+            _ASOF,
+            family="nearest_expiry_lot",
+            product="Bánh quy bơ",
+            date=_period("yesterday"),
+        ),
+        _ex(
+            "Thang 5/2024 sau khi tru het chi phi van hanh, An Binh con lai rong bao nhieu",
+            _ASOF,
+            family="net_profit",
+            period=_period("month", month=5, year=2024),
+        ),
+        _ex(
+            "Cac don phat sinh thang 5/2024 tai An Binh co bao nhieu don duoc tach giao it nhat 2 dot tinh den hom nay",
+            _ASOF,
+            family="orders_min_deliveries",
+            n=2,
+            period=_period("month", month=5, year=2024),
+        ),
+        _ex(
+            "Quy 1/2024 doanh so cac mat hang ngoai danh muc thuoc ke don tai An Binh dat bao nhieu",
+            _ASOF,
+            family="otc_revenue",
+            period=_period("quarter", q=1, year=2024),
+        ),
+        _ex(
+            "Cuoi ngay hom nay tai An Binh co may san pham kinh doanh bi cham muc ton bang khong",
+            _ASOF,
+            family="out_of_stock_count",
+            date=_period("today"),
+        ),
+        _ex(
+            "Quy 1/2024 cua hang An Binh bo ra bao nhieu tien tren cac hoa don nhap kho",
+            _ASOF,
+            family="purchase_total",
+            period=_period("quarter", q=1, year=2024),
+        ),
+        _ex(
+            "Trong quy 2/2024 mang thuoc ban theo toa mang lai cho An Binh bao nhieu doanh thu",
+            _ASOF,
+            family="rx_revenue",
+            period=_period("quarter", q=2, year=2024),
+        ),
+        _ex(
+            "O tiem An Binh suot thang Nam 2024, phan thuoc can toa chiem ty trong may % tren ca tiem",
+            _ASOF,
+            family="rx_share",
+            period=_period("month", month=5, year=2024),
+        ),
+        _ex(
+            "Cuoi ngay hom qua toan bo hang nam trong kho An Binh quy ra von dang gia bao nhieu",
+            _ASOF,
+            family="stock_value",
+            date=_period("yesterday"),
+        ),
+        _ex(
+            "Thang 5/2024 vi khach nao mua nhieu don hang nhat tai tiem An Binh",
+            _ASOF,
+            family="top_customers",
+            k=1,
+            by="order_count",
+            mode="max",
+            period=_period("month", month=5, year=2024),
+        ),
+        _ex(
+            "Lap bang 3 nguoi dang con du no cao nhat o An Binh tinh den het hom qua",
+            _ASOF,
+            family="top_debtors",
+            k=3,
+            date=_period("yesterday"),
+        ),
+        _ex(
+            "Thang truoc nhan vien nao dung dau ve doanh so ban ra tai An Binh",
+            _ASOF,
+            family="top_employee",
+            period=_period("month_last"),
+        ),
+        _ex(
+            "Thang 5/2024 nha phan phoi nao ban hang cho An Binh voi kim ngach nhap cao nhat",
+            _ASOF,
+            family="top_supplier",
+            period=_period("month", month=5, year=2024),
+        ),
+    ),
+    (
+        _ex(
+            "Trong quy 1/2024 bo phan van chuyen cua An Binh da thuc hien bao nhieu dot giao hang",
+            _ASOF,
+            family="delivery_count",
+            period=_period("quarter", q=1, year=2024),
+        ),
+        _ex(
+            "Thang 5/2024 o An Binh co bao nhieu don ban vuot muc > 420000 dong",
+            _ASOF,
+            family="orders_min_amount",
+            x=420000,
+            op=">",
+            period=_period("month", month=5, year=2024),
+        ),
+        _ex(
+            "Tong doanh thu toan tiem An Binh trong quy 1 nam 2024 dat bao nhieu",
+            _ASOF,
+            family="none",
+        ),
+    ),
+)
+
 
 def ext_few_shots(few_shot_set: int) -> tuple[ExtFewShot, ...]:
     """One vote's few-shots; event-family examples only while those families are on."""
-    examples = EXT_FEW_SHOT_SETS[few_shot_set % len(EXT_FEW_SHOT_SETS)]
+    idx = few_shot_set % len(EXT_FEW_SHOT_SETS)
+    examples = EXT_FEW_SHOT_SETS[idx]
+    if settings.ext_few_shot_select:
+        examples = examples + EXT_FEW_SHOT_EXTRA[idx]
     if settings.event_families:
         return examples
     return tuple(ex for ex in examples if ex.parsed["family"] not in EVENT_FAMILIES)
 
 
-def build_ext_messages(
+def select_ext_few_shots(
+    question_text: str,
+    few_shot_set: int,
+    keep: int,
+) -> tuple[tuple[int, ...], tuple[ExtFewShot, ...]]:
+    """Keep top-ranked examples of `few_shot_set` in their original set order."""
+    examples = ext_few_shots(few_shot_set)
+    limit = min(max(keep, 0), len(examples))
+    if limit == 0:
+        return (), ()
+    ranked = rank_examples(
+        question_text,
+        [ex.question for ex in examples],
+        mask=EXT_EXAMPLE_MASK_WORDS,
+    )
+    chosen = tuple(sorted(ranked[:limit]))
+    return chosen, tuple(examples[i] for i in chosen)
+
+
+def build_ext_messages_from_examples(
     question_text: str,
     as_of: datetime.date,
     ctx: ShopContext,
-    few_shot_set: int,
-    example_limit: int | None = None,
+    examples: tuple[ExtFewShot, ...] | list[ExtFewShot],
 ) -> list[dict[str, str]]:
-    examples = ext_few_shots(few_shot_set)
-    if example_limit is not None:
-        examples = examples[: max(example_limit, 0)]
     system = _SYSTEM if settings.event_families else _SYSTEM_NO_EVENTS
     messages = [{"role": "system", "content": system}]
     for example in examples:
@@ -609,6 +821,22 @@ def build_ext_messages(
         }
     )
     return messages
+
+
+def build_ext_messages(
+    question_text: str,
+    as_of: datetime.date,
+    ctx: ShopContext,
+    few_shot_set: int,
+    example_limit: int | None = None,
+) -> list[dict[str, str]]:
+    examples = ext_few_shots(few_shot_set)
+    if example_limit is not None:
+        if settings.ext_few_shot_select:
+            _indices, examples = select_ext_few_shots(question_text, few_shot_set, example_limit)
+        else:
+            examples = examples[: max(example_limit, 0)]
+    return build_ext_messages_from_examples(question_text, as_of, ctx, examples)
 
 
 def _user_message(

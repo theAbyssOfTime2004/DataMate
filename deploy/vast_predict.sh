@@ -33,7 +33,7 @@ cp -r "${REPO}/rules" /code/rules
 cp -r "${REPO}/evals" /code/evals
 cp -r "${REPO}/src" /code/src
 chmod +x /code/predict.sh
-python3 -m pip install --no-cache-dir -q -r /code/requirements.txt
+python3 -m pip install --no-cache-dir -q --timeout 30 -r /code/requirements.txt   || python3 -m pip install --no-cache-dir -q -i https://mirrors.aliyun.com/pypi/simple/ -r /code/requirements.txt
 PYTHONPATH=/code/src:/code python3 -c "import duckdb, vllm, datamate.predict; print('ok vllm', vllm.__version__)"
 
 # The measurement server (vast_serve.sh) holds the GPUs.
@@ -45,6 +45,7 @@ mkdir -p "${OUT_DIR}"
 # As the image's ENV (the scoring command runs: bash /code/predict.sh).
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 NCCL_P2P_DISABLE=1
 export DATAMATE_DATA_DIR="${DATA_DIR}" DATAMATE_OUT_DIR="${OUT_DIR}"
+export DATAMATE_MODEL_DIR=/code/models/Qwen3-14B-FP8  # the link above (any model under test)
 
 start="$(date +%s)"
 bash /code/predict.sh 2>&1 | tee "${OUT_DIR}/predict_stdout.log"

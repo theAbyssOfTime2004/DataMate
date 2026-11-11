@@ -14,7 +14,7 @@ from datamate.parse.plain import PLAIN_FEW_SHOTS
 from datamate.query.attributes import ATTR_FEW_SHOT_SETS
 from datamate.query.defined_terms import RANKING_ROW_FEW_SHOTS, TERM_FEW_SHOTS, UNIT_ROW_FEW_SHOTS
 from datamate.query.events import EVENT_FEW_SHOT_SETS
-from datamate.query.ext.prompts import EXT_FEW_SHOT_SETS
+from datamate.query.ext.prompts import EXT_FEW_SHOT_EXTRA, EXT_FEW_SHOT_SETS
 from datamate.query.ext.verify import VERIFY_FEW_SHOTS
 from datamate.query.missing_attributes import ASK_FEW_SHOTS
 from datamate.query.missing_groups import MISSING_GROUP_FEW_SHOTS
@@ -57,7 +57,7 @@ def test_few_shot_questions_stay_below_the_train_similarity_cutoff() -> None:
             references.append(_normalise(json.loads(line)["question"]))
 
     examples = [
-        *(ex for group in (*FEW_SHOT_SETS, *EXT_FEW_SHOT_SETS) for ex in group),
+        *(ex for group in (*FEW_SHOT_SETS, *EXT_FEW_SHOT_SETS, *EXT_FEW_SHOT_EXTRA) for ex in group),
         *VERIFY_FEW_SHOTS,
         *SUBJECTIVE_FEW_SHOTS,
         *PRODUCT_MATCH_FEW_SHOTS,

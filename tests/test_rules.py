@@ -39,3 +39,16 @@ def test_train_rules_match_the_rulebook_defaults() -> None:
 def test_rule_config_rejects_unknown_fields() -> None:
     with pytest.raises(ValidationError):
         RuleConfig.model_validate({"extra_shop_rule": True})
+
+
+def test_shift_keys_in_vietnamese_become_spec_names():
+    from datamate.rules.from_rulebook import canonical_shift_names
+
+    raw = {"ca sáng": ["06:00:00", "13:59:59"], "Ca Chiều": ["14:00:00", "21:59:59"]}
+    assert canonical_shift_names(raw) == {
+        "morning": ["06:00:00", "13:59:59"],
+        "afternoon": ["14:00:00", "21:59:59"],
+    }
+    same = {"morning": ["06:00:00", "13:59:59"], "afternoon": ["14:00:00", "21:59:59"]}
+    assert canonical_shift_names(same) == same
+    assert canonical_shift_names({"ca tối": ["22:00:00", "23:59:59"]}) == {"ca tối": ["22:00:00", "23:59:59"]}

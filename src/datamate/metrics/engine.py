@@ -453,6 +453,9 @@ class MetricEngine:
             )
             params.extend(filters.customer_segment)
         if filters.shift is not None:
+            if filters.shift not in self.rules.shifts:
+                # The rulebook names no such shift: abstain rather than guess its hours.
+                raise RuleUnsupported(f"shift:{filters.shift}")
             start, end = self.rules.shifts[filters.shift]
             parts.append("CAST(o.order_ts AS TIME) BETWEEN ? AND ?")
             params.extend([start, end])

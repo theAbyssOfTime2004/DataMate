@@ -16,8 +16,15 @@ from datamate.query.adjudicate import differ_only_in_ranges, pick_period_reading
 from datamate.query.context import ShopContext
 from datamate.query.convert import ConvertError
 from datamate.query.ext.convert import to_ext_query_spec
-from datamate.query.ext.prompts import build_ext_messages, ext_few_shots
+from datamate.query.ext.prompts import (
+    EXT_EXAMPLE_MASK_WORDS,
+    build_ext_messages,
+    build_ext_messages_from_examples,
+    ext_few_shots,
+    select_ext_few_shots,
+)
 from datamate.query.ext.schema import EXT_TOP_LEVEL_KEYS, ext_parsed_schema
+from datamate.query.ext.select import rank_examples
 from datamate.query.ext.spec import ExtQuerySpec, NoneQuery
 from datamate.query.parse import ParseAttempt, fit_examples
 from datamate.query.product_match import product_matcher
@@ -39,6 +46,7 @@ class ExtParseResult:
     split_vote: bool = False
     # True when the votes differed only in date ranges and the tie-break picked one.
     period_adjudicated: bool = False
+    third_vote: dict[str, Any] | None = None
 
 
 def parse_ext_question(
@@ -58,7 +66,7 @@ def parse_ext_question(
     attempts: list[ParseAttempt] = []
     outcomes: list[tuple[str, ExtQuerySpec | None]] = []
     for few_shot_set in range(vote_count):
-        messages, dropped = _fit_messages(question, as_of, ctx, few_shot_set, client)
+        messages, dropped, kept = _fit_messages(question, as_of, ctx, few_shot_set, client)
         outcomes.append(
             _vote(
                 question,
@@ -70,9 +78,25 @@ def parse_ext_question(
                 attempts,
                 dropped,
                 same_product,
+                few_shots_kept=kept,
             )
         )
-    return _decide(outcomes, attempts, as_of, rules, cal, question, client)
+    result = _decide(outcomes, attempts, as_of, rules, cal, question, client)
+    if result.reason == "disagreement" and settings.ext_third_vote_log:
+        specs = [spec for _status, spec in outcomes if spec is not None]
+        first_keys = [ext_semantic_key(spec, as_of, rules, cal) for spec in specs]
+        result.third_vote = _run_third_vote(
+            question,
+            as_of,
+            ctx,
+            schema,
+            client,
+            rules,
+            cal,
+            same_product,
+            first_keys,
+        )
+    return result
 
 
 def _fit_messages(
@@ -81,13 +105,82 @@ def _fit_messages(
     ctx: ShopContext,
     few_shot_set: int,
     client: Any,
-) -> tuple[list[dict[str, str]], int]:
+) -> tuple[list[dict[str, str]], int, list[int] | None]:
     total = len(ext_few_shots(few_shot_set))
-    return fit_examples(
+    messages, dropped = fit_examples(
         total,
         lambda keep: build_ext_messages(question, as_of, ctx, few_shot_set, example_limit=keep),
         client,
     )
+    kept: list[int] | None = None
+    if settings.ext_few_shot_select:
+        indices, _selected = select_ext_few_shots(question, few_shot_set, total - dropped)
+        kept = list(indices)
+    return messages, dropped, kept
+
+
+def _run_third_vote(
+    question: str,
+    as_of: datetime.date,
+    ctx: ShopContext,
+    schema: dict[str, Any],
+    client: Any,
+    rules: RuleConfig,
+    cal: LunarCalendar,
+    same_product: Callable[[str], bool] | None,
+    first_keys: list[str],
+) -> dict[str, Any]:
+    joined = ext_few_shots(0) + ext_few_shots(1)
+    ranked_indices = rank_examples(
+        question,
+        [ex.question for ex in joined],
+        mask=EXT_EXAMPLE_MASK_WORDS,
+    )
+    ranked_examples = [joined[i] for i in ranked_indices]
+    total = len(ranked_examples)
+    try:
+        messages, dropped = fit_examples(
+            total,
+            lambda keep: build_ext_messages_from_examples(
+                question,
+                as_of,
+                ctx,
+                list(reversed(ranked_examples[: max(keep, 0)])),
+            ),
+            client,
+        )
+        third_attempts: list[ParseAttempt] = []
+        status, spec = _vote(
+            question,
+            2,
+            messages,
+            schema,
+            client,
+            as_of,
+            third_attempts,
+            dropped,
+            same_product,
+        )
+        raw_json = third_attempts[-1].raw_json if third_attempts else None
+        agrees_with: list[int] = []
+        if status == "ok" and spec is not None:
+            third_key = ext_semantic_key(spec, as_of, rules, cal)
+            agrees_with = [i for i, k in enumerate(first_keys) if k == third_key]
+        return {
+            "status": status,
+            "raw_json": raw_json,
+            "few_shots_dropped": dropped,
+            "agrees_with": agrees_with,
+        }
+    except LLMUnavailable:
+        raise
+    except Exception:  # noqa: BLE001 — never turn disagreement into another reason
+        return {
+            "status": "fail",
+            "raw_json": None,
+            "few_shots_dropped": 0,
+            "agrees_with": [],
+        }
 
 
 def _vote(
@@ -100,30 +193,41 @@ def _vote(
     attempts: list[ParseAttempt],
     few_shots_dropped: int,
     same_product: Callable[[str], bool] | None = None,
+    few_shots_kept: list[int] | None = None,
 ) -> tuple[str, ExtQuerySpec | None]:
     raw, error = _call(client, messages, schema)
-    attempts.append(ParseAttempt(few_shot_set, raw, error, few_shots_dropped))
+    attempts.append(ParseAttempt(few_shot_set, raw, error, few_shots_dropped, few_shots_kept))
     if error is not None or raw is None:
         return "fail", None
     try:
         spec = to_ext_query_spec(raw, as_of, question, same_product)
     except ConvertError as exc:
-        attempts[-1] = ParseAttempt(few_shot_set, raw, str(exc), few_shots_dropped)
+        attempts[-1] = ParseAttempt(few_shot_set, raw, str(exc), few_shots_dropped, few_shots_kept)
         retried = _retry(messages, raw, str(exc))
         second, second_error = _call(client, retried, schema)
         if second_error is not None or second is None:
             attempts.append(
                 ParseAttempt(
-                    few_shot_set, second, second_error or "empty response", few_shots_dropped
+                    few_shot_set,
+                    second,
+                    second_error or "empty response",
+                    few_shots_dropped,
+                    few_shots_kept,
                 )
             )
             return "fail", None
         try:
             spec = to_ext_query_spec(second, as_of, question, same_product)
         except ConvertError as retry_exc:
-            attempts.append(ParseAttempt(few_shot_set, second, str(retry_exc), few_shots_dropped))
+            attempts.append(
+                ParseAttempt(
+                    few_shot_set, second, str(retry_exc), few_shots_dropped, few_shots_kept
+                )
+            )
             return "fail", None
-        attempts.append(ParseAttempt(few_shot_set, second, None, few_shots_dropped))
+        attempts.append(
+            ParseAttempt(few_shot_set, second, None, few_shots_dropped, few_shots_kept)
+        )
         return _outcome(spec)
     return _outcome(spec)
 

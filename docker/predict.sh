@@ -19,6 +19,12 @@ GPU_UTIL="${DATAMATE_GPU_UTIL:-0.90}"
 MAX_SEQS="${DATAMATE_MAX_NUM_SEQS:-16}"
 VLLM_PORT="${DATAMATE_VLLM_PORT:-8000}"
 VLLM_WAIT_S="${DATAMATE_VLLM_WAIT_S:-900}"
+# Development only (model comparisons); the defaults are the submitted configuration.
+REASONING_PARSER="${DATAMATE_REASONING_PARSER-qwen3}"
+VLLM_EXTRA=()
+if [[ -n "${DATAMATE_VLLM_EXTRA_ARGS:-}" ]]; then
+  read -r -a VLLM_EXTRA <<< "${DATAMATE_VLLM_EXTRA_ARGS}"
+fi
 
 mkdir -p "${OUT_DIR}" "${OUT_DIR}/logs" "${OUT_DIR}/work"
 export HF_HUB_OFFLINE=1
@@ -98,7 +104,8 @@ vllm serve "${MODEL_DIR}" \
   --max-num-seqs "${MAX_SEQS}" \
   --seed 0 \
   --enable-prefix-caching \
-  --reasoning-parser qwen3 \
+  ${REASONING_PARSER:+--reasoning-parser "${REASONING_PARSER}"} \
+  "${VLLM_EXTRA[@]}" \
   >"${OUT_DIR}/vllm.log" 2>&1 &
 VLLM_PID=$!
 
