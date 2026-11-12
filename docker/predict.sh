@@ -41,6 +41,15 @@ export LLM_API_KEY="${LLM_API_KEY:-EMPTY}"
 export LLM_DISABLE_THINKING="${LLM_DISABLE_THINKING:-true}"
 # Same as the development .env (thinking retries can take minutes).
 export LLM_TIMEOUT_S="${LLM_TIMEOUT_S:-300}"
+# Agent fallback for questions the pipeline abstains on, as measured on 2026-11-12
+# (train 7 right / 0 wrong, public 0.741 -> 0.744). Thinking adds up to 3072 output
+# tokens per step, so the step budget keeps prompt + output inside 16384.
+export AGENT_FALLBACK="${AGENT_FALLBACK:-true}"
+export AGENT_THINKING="${AGENT_THINKING:-true}"
+export AGENT_BUDGET_TOKENS="${AGENT_BUDGET_TOKENS:-11000}"
+# New-term gate: a question about a rulebook row not in rules/known_rows.json (the train
+# rows) leaves the fixed pipeline for the agent, else abstains (public 0.742 -> 0.743).
+export NEW_TERM_GATE="${NEW_TERM_GATE:-true}"
 # Code runs from /code/src (the files the logs reference); evals/ checks the submission.
 export PYTHONPATH="${CODE_DIR}/src:${CODE_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 export DATAMATE_PROJECT_ROOT="${CODE_DIR}"

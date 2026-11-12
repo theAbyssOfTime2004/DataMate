@@ -29,6 +29,7 @@ from datamate.agent.tools import (
     render_result,
     rule_text,
 )
+from datamate.agent.views import view_sql_note, views_block
 from datamate.query.defined_terms import related_rows
 from datamate.rules.model import RuleConfig
 from datamate.rules.parse_rulebook import RuleRow
@@ -93,6 +94,10 @@ class AgentContext:
     rule_rows: list[RuleRow]
     readme: str | None = None
     raw_tables: list[Any] = field(default_factory=list)
+    # Shop brief (agent/brief.py), made once per shop; "" when off.
+    brief: str = ""
+    # Checked metric views from rulebook rows (agent/views.py), made once per shop.
+    views: list[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -128,12 +133,31 @@ def build_messages(
     if ctx.readme:
         text = ctx.readme.strip()
         readme = "Shop README:\n" + (text if len(text) <= readme_chars else text[:readme_chars] + "…")
-    blocks = [schema, dates, rules, readme] if variant == 0 else [rules, readme, dates, schema]
+    brief = ("Shop brief:\n" + ctx.brief) if ctx.brief else ""
+    views = views_block(ctx.views)
+    if variant == 0:
+        blocks = [schema, views, brief, dates, rules, readme]
+    elif variant == 1:
+        blocks = [rules, views, readme, dates, brief, schema]
+    else:
+        blocks = [schema, rules, views, brief, dates, readme]
     system = "\n\n".join([_INSTRUCTIONS, _TYPES_NOTE, *[b for b in blocks if b]])
     user = f"Question: {question}\nToday (as_of_date): {as_of.isoformat()}"
-    if variant == 1:
-        user += "\nFirst decide which rulebook row defines what is asked."
+    user += STRATEGY_HINTS.get(variant, "")
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+# How each strategy works (variant 0 has no hint). Different ways of working make the
+# runs fail differently, so agreement between them means more than two runs of one way.
+STRATEGY_HINTS: dict[int, str] = {
+    1: "\nFirst decide which rulebook row defines what is asked.",
+    2: (
+        "\nWork by parts: first list in \"thought\" every condition the question sets "
+        "(what is measured, period, filters, grouping, ranking, unit). Check each part with "
+        "its own small query (the filter values as stored, the period's rows), then write "
+        "the answer SQL so that it holds every listed part."
+    ),
+}
 
 
 def _round_half_up(value: Any, places: int) -> Decimal:
@@ -227,8 +251,11 @@ def run_agent(
 ) -> AgentRun:
     db = AgentDB(ctx.connection, ctx.rules, ctx.raw_tables, timeout_s=sql_timeout_s)
     try:
+        if ctx.views:
+            db.add_views(ctx.views)
         messages = build_messages(question, as_of, ctx, db, variant)
         steps: list[dict[str, Any]] = []
+        failed: dict[str, str] = {}
         for _ in range(max_steps):
             if _estimate_tokens(messages) > budget_tokens:
                 return AgentRun(Answer.abstain(), steps=steps, stop="context_budget")
@@ -241,7 +268,20 @@ def run_agent(
             steps.append(step)
             messages.append({"role": "assistant", "content": json.dumps(out, ensure_ascii=False)})
             if action == "sql":
-                feedback = _run_feedback(db, str(out.get("sql") or ""))
+                sql_key = " ".join(str(out.get("sql") or "").split()).casefold()
+                if sql_key in failed:
+                    # Small models resend a failed call unchanged; say so instead of
+                    # running it again.
+                    feedback = (
+                        "You already ran this exact query and it failed: "
+                        f"{failed[sql_key][:200]}\nWrite a different query."
+                    )
+                else:
+                    feedback = _run_feedback(db, str(out.get("sql") or ""))
+                    if "does not exist" in feedback:
+                        feedback += "\nTables and views: " + ", ".join(db.names())
+                    if not feedback.startswith("Result:"):
+                        failed[sql_key] = feedback
             elif action == "rule":
                 row = find_rule(str(out.get("rule") or ""), ctx.rule_rows)
                 feedback = rule_text(row) if row else "No rulebook row has that name."
@@ -362,31 +402,58 @@ def answer_with_agent(
     *,
     judge_threshold: float | None = 0.9,
     allow_unanswerable: bool = False,
+    strategies: tuple[int, ...] | list[int] = (0, 1),
+    min_votes: int = 2,
     **kwargs: Any,
 ) -> tuple[Answer, dict[str, Any]]:
-    """Two runs (prompt layouts 0 and 1) must give the same usable answer, and a yes/no
-    judge must accept each run's SQL against its cited rule row; else abstain. The second
-    run is skipped when the first one is not usable."""
+    """Runs with different strategies (`strategies`, in order) until `min_votes` of them
+    give the same usable answer, and a yes/no judge must accept the SQL of each run in
+    that group against its cited rule row; else abstain. Runs stop as soon as an answer
+    has its votes or no answer can still reach them (with the default two strategies:
+    the second run only when the first is usable, and both must agree)."""
     from datamate.agent.judge import judge_probability
 
-    runs = [run_agent(question, as_of, ctx, client, 0, **kwargs)]
-    if _usable(runs[0].answer, allow_unanswerable):
-        runs.append(run_agent(question, as_of, ctx, client, 1, **kwargs))
+    runs: list[AgentRun] = []
+    groups: list[list[int]] = []  # indexes of runs with the same usable answer
+    winner: list[int] | None = None
+    for k, variant in enumerate(strategies):
+        left = len(strategies) - k
+        best = max((len(g) for g in groups), default=0)
+        if best + left < min_votes:
+            break
+        run = run_agent(question, as_of, ctx, client, variant, **kwargs)
+        runs.append(run)
+        if not _usable(run.answer, allow_unanswerable):
+            continue
+        for group in groups:
+            if same_answer(runs[group[0]].answer, run.answer):
+                group.append(len(runs) - 1)
+                break
+        else:
+            groups.append([len(runs) - 1])
+        winner = next((g for g in groups if len(g) >= min_votes), None)
+        if winner is not None:
+            break
     trace: dict[str, Any] = {
         "runs": [
-            {"stop": r.stop, "answer": r.answer.model_dump(mode="json"), "sql": r.sql, "rule": r.rule, "steps": r.steps}
-            for r in runs
-        ]
+            {"strategy": v, "stop": r.stop, "answer": r.answer.model_dump(mode="json"), "sql": r.sql, "rule": r.rule, "steps": r.steps}
+            for v, r in zip(strategies, runs)
+        ],
+        "votes": [len(g) for g in groups],
     }
-    first = runs[0].answer
-    trace["agreed"] = len(runs) == 2 and same_answer(first, runs[1].answer)
-    if not trace["agreed"]:
+    trace["agreed"] = winner is not None
+    if winner is None:
         return Answer.abstain(), trace
+    first = runs[winner[0]].answer
     if judge_threshold is not None and first.type != "unanswerable":
         probs = []
-        for run in runs:
+        for index in winner:
+            run = runs[index]
             row = cited_rule(run.rule or "", ctx.rule_rows)
             rule = f"{row.name}: {row.text}" if row else (run.rule or "")
+            note = view_sql_note(run.sql or "", ctx.views)
+            if note:
+                rule += "\n" + note
             probs.append(
                 judge_probability(question, as_of, rule, run.sql or "", _result_text(run.answer), client)
             )

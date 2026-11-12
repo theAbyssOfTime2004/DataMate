@@ -153,6 +153,23 @@ class AgentDB:
         self.tables = self._present_tables()
         self._create_views()
         self.raw_names = self._register_raw(raw_tables or [])
+        self.view_names: list[str] = []
+
+    def add_views(self, views: list[Any]) -> None:
+        """Metric views (agent/views.py) as temp views of this cursor; a view that no
+        longer runs is left out."""
+        for view in views:
+            try:
+                self.cur.execute(f'CREATE OR REPLACE TEMP VIEW "{view.name}" AS {view.sql}')
+            except duckdb.Error:
+                continue
+            if view.name not in self.view_names:
+                self.view_names.append(view.name)
+
+    def names(self) -> list[str]:
+        """Every table and view the agent may read."""
+        sales = ["sales_lines", "sales_orders"] if "orders" in self.tables else []
+        return [*sales, *self.tables, *self.view_names, *(n for n, _ in self.raw_names)]
 
     def close(self) -> None:
         try:

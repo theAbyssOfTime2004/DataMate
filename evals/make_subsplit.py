@@ -4,6 +4,8 @@ predict run on a rented box. Answers are left out: score the run locally.
 Usage:
     .venv\\Scripts\\python evals/make_subsplit.py --src train --subset val --out dist/vast/train_val
     .venv\\Scripts\\python evals/make_subsplit.py --src train --shops biz_104,biz_110 --out ...
+    .venv\\Scripts\\python evals/make_subsplit.py --src train --ids set.json --out ...
+      (set.json: a list of question ids, or of objects with "id"; their shops are kept)
 """
 
 from __future__ import annotations
@@ -30,11 +32,20 @@ def main() -> int:
     ap.add_argument("--src", required=True, help="split name under DATA_ROOT (train)")
     ap.add_argument("--subset", help="a key of evals/splits.yaml (val, holdout_family, dev, poc)")
     ap.add_argument("--shops", help="comma-separated business ids")
+    ap.add_argument("--ids", type=Path, help="JSON list of question ids to keep")
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
-    if bool(args.subset) == bool(args.shops):
-        ap.error("give exactly one of --subset / --shops")
-    if args.shops:
+    if sum(map(bool, (args.subset, args.shops, args.ids))) != 1:
+        ap.error("give exactly one of --subset / --shops / --ids")
+    ids: set[str] | None = None
+    if args.ids:
+        items = json.loads(args.ids.read_text(encoding="utf-8"))
+        ids = {x["id"] if isinstance(x, dict) else str(x) for x in items}
+        shops = set()
+        for line in (settings.split_dir(args.src) / "questions.jsonl").read_text(encoding="utf-8").splitlines():
+            if line.strip() and json.loads(line)["id"] in ids:
+                shops.add(json.loads(line)["business_id"])
+    elif args.shops:
         shops = {s.strip() for s in args.shops.split(",") if s.strip()}
     else:
         splits = yaml.safe_load((PROJECT_ROOT / "evals" / "splits.yaml").read_text(encoding="utf-8"))
@@ -51,7 +62,10 @@ def main() -> int:
             shutil.copy2(src / name, out / name)
     kept = []
     for line in (src / "questions.jsonl").read_text(encoding="utf-8").splitlines():
-        if line.strip() and json.loads(line)["business_id"] in shops:
+        if not line.strip():
+            continue
+        item = json.loads(line)
+        if item["business_id"] in shops and (ids is None or item["id"] in ids):
             kept.append(line)
     (out / "questions.jsonl").write_text("\n".join(kept) + "\n", encoding="utf-8")
     for shop in sorted(shops):

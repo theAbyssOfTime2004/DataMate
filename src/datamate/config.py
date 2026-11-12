@@ -169,6 +169,7 @@ class Settings(BaseSettings):
             "disagreement",
             "engine_abstain",
             "rank_verify_low",
+            "new_term",
         ]
     )
     agent_max_steps: int = 8
@@ -181,6 +182,25 @@ class Settings(BaseSettings):
     agent_unanswerable: bool = False
     # Qwen3 thinking for the agent's steps (the judge stays a first-token check).
     agent_thinking: bool = False
+    # Agent strategies (prompt layouts / ways of working, agent/loop.py STRATEGY_HINTS) run
+    # in this order until `agent_min_votes` give the same answer. [0, 1] with 2 votes is
+    # the measured 2026-11-12 setup (both runs must agree).
+    agent_strategies: list[int] = Field(default_factory=lambda: [0, 1])
+    agent_min_votes: int = 2
+    # Shop brief (agent/brief.py): data facts and notes written once per shop, shown to
+    # every agent run there.
+    agent_brief: bool = False
+    # Metric views (agent/views.py): rulebook rows that define a measure, written once per
+    # shop as checked SQL views the agent aggregates over.
+    agent_views: bool = False
+    # Measurement only: after mapping, every question goes straight to the agent (no parse),
+    # to measure the agent on questions with known answers. Never on in a submission.
+    agent_only: bool = False
+    # New-term gate: a question about a rulebook row that is not among the train rulebook's
+    # rows (rules/known_rows.json, or same name with another definition) is taken from the
+    # fixed pipeline: abstain, or the agent when the fallback is on ("new_term" reason).
+    # The pipeline's answer stays in the trace (new_term_held).
+    new_term_gate: bool = False
     missing_group_check: bool = True
     missing_group_kinds: int = 50
     defined_term_threshold: float = 0.9

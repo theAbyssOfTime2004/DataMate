@@ -133,6 +133,10 @@ class _BusinessBundle:
     # Item plus add-on cells the ETL could not split (per-product answers abstain).
     unsplit_addon_cells: int = 0
     readme_text: str | None = None
+    # Agent shop brief, made on the first agent question of the shop.
+    agent_brief: str | None = None
+    agent_views: list[Any] | None = None
+    brief_lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
     def product_words(self) -> frozenset[str]:
@@ -169,6 +173,7 @@ class PipelineSystem:
         self._ranking_rows_by_split: dict[str, list[RuleRow]] = {}
         self._ranking_rows_lock = threading.Lock()
         self._unit_rows_by_split: dict[str, list[RuleRow]] = {}
+        self._new_rows_by_split: dict[str, list[RuleRow]] = {}
 
     @property
     def client(self) -> Any:
@@ -251,6 +256,11 @@ class PipelineSystem:
                 trace["abstain_reason"] = "mapping_failed"
                 trace["timings"]["total_s"] = round(time.perf_counter() - wall_t0, 6)
                 return Answer.abstain(), trace
+            if settings.agent_only:
+                trace["abstain_reason"] = "agent_only"
+                answer = self._answer_via_agent(question, bundle, trace, force=True)
+                trace["timings"]["total_s"] = round(time.perf_counter() - wall_t0, 6)
+                return answer, trace
 
             if term is not None:
                 ranked = self._answer_via_rank(question, term, bundle, trace, wall_t0)
@@ -312,6 +322,14 @@ class PipelineSystem:
                     trace["unanswerable_reason"] = answer.reason
             if answer.type == "abstain" and settings.missing_attribute_check:
                 answer = self._missing_attribute(question, bundle, answer, trace)
+            if answer.type != "abstain" and settings.new_term_gate:
+                row = self._new_term(split, question.question, trace)
+                if row is not None:
+                    # The fixed pipeline was not built for this definition.
+                    trace["new_term"] = row.name
+                    trace["new_term_held"] = answer.model_dump(mode="json")
+                    trace["abstain_reason"] = "new_term"
+                    answer = Answer.abstain()
             if answer.type == "abstain" and settings.agent_fallback:
                 answer = self._answer_via_agent(question, bundle, trace)
             return answer, trace
@@ -328,35 +346,44 @@ class PipelineSystem:
             return Answer.abstain(), trace
 
     def _answer_via_agent(
-        self, question: Question, bundle: _BusinessBundle, trace: dict[str, Any]
+        self,
+        question: Question,
+        bundle: _BusinessBundle,
+        trace: dict[str, Any],
+        force: bool = False,
     ) -> Answer:
         """Agent fallback for parse / coverage abstains; the abstain stays otherwise."""
         reason = str(trace.get("abstain_reason") or "")
-        if bundle.connection is None or not any(
+        if bundle.connection is None or not force and not any(
             reason == r or reason.startswith(r + ":") for r in settings.agent_reasons
         ):
             return Answer.abstain()
         from datamate.agent import AgentContext, answer_with_agent
 
-        ctx = AgentContext(
-            connection=bundle.connection,
-            rules=bundle.rules,
-            calendar=bundle.calendar,
-            rule_rows=list(bundle.rule_notes),
-            readme=bundle.readme_text,
-            raw_tables=list(bundle.raw_tables),
-        )
+        client = ThinkingClient(self.client) if settings.agent_thinking else self.client
         t0 = time.perf_counter()
         try:
+            ctx = AgentContext(
+                connection=bundle.connection,
+                rules=bundle.rules,
+                calendar=bundle.calendar,
+                rule_rows=list(bundle.rule_notes),
+                readme=bundle.readme_text,
+                raw_tables=list(bundle.raw_tables),
+                brief=self._agent_brief(bundle, client) if settings.agent_brief else "",
+                views=self._agent_views(bundle, client) if settings.agent_views else [],
+            )
             answer, agent_trace = answer_with_agent(
                 question.question,
                 question.as_of_date,
                 ctx,
-                ThinkingClient(self.client) if settings.agent_thinking else self.client,
+                client,
                 max_steps=settings.agent_max_steps,
                 budget_tokens=settings.agent_budget_tokens,
                 judge_threshold=settings.agent_judge_threshold,
                 allow_unanswerable=settings.agent_unanswerable,
+                strategies=tuple(settings.agent_strategies),
+                min_votes=settings.agent_min_votes,
             )
         except LLMUnavailable:
             raise
@@ -365,12 +392,48 @@ class PipelineSystem:
             return Answer.abstain()
         trace["timings"]["agent_s"] = round(time.perf_counter() - t0, 6)
         trace["agent"] = agent_trace
+        if ctx.views:
+            trace["agent_views"] = [v.name for v in ctx.views]
         if answer.type != "abstain":
             trace["agent_from"] = reason
             trace["abstain_reason"] = None
             if answer.type == "unanswerable":
                 trace["unanswerable_reason"] = answer.reason
         return answer
+
+    def _agent_brief(self, bundle: _BusinessBundle, client: Any) -> str:
+        """The shop brief, made once per shop (other questions of the shop wait for it)."""
+        with bundle.brief_lock:
+            if bundle.agent_brief is None:
+                from datamate.agent.brief import make_brief
+
+                assert bundle.connection is not None
+                bundle.agent_brief = make_brief(
+                    bundle.connection,
+                    bundle.rules,
+                    list(bundle.raw_tables),
+                    bundle.readme_text,
+                    list(bundle.rule_notes),
+                    client,
+                )
+            return bundle.agent_brief
+
+    def _agent_views(self, bundle: _BusinessBundle, client: Any) -> list[Any]:
+        """The shop's checked metric views, made once per shop."""
+        with bundle.brief_lock:
+            if bundle.agent_views is None:
+                from datamate.agent.views import build_views
+
+                assert bundle.connection is not None
+                bundle.agent_views = build_views(
+                    bundle.connection,
+                    bundle.rules,
+                    list(bundle.raw_tables),
+                    bundle.readme_text,
+                    list(bundle.rule_notes),
+                    client,
+                )
+            return bundle.agent_views
 
     def _parse_and_answer(
         self,
@@ -652,6 +715,22 @@ class PipelineSystem:
             trace["abstain_reason"] = None
         trace["timings"]["total_s"] = round(time.perf_counter() - wall_t0, 6)
         return answer, trace
+
+    def _new_term(self, split: str, question: str, trace: dict[str, Any]) -> RuleRow | None:
+        """The rule row new to the pipeline (rules/known.py) that the question asks about."""
+        from datamate.rules.known import new_rows
+
+        with self._ranking_rows_lock:
+            rows = self._new_rows_by_split.get(split)
+            if rows is None:
+                rows = new_rows(list(self._rulebook_for(split).notes))
+                self._new_rows_by_split[split] = rows
+        if not rows:
+            return None
+        term, asked = match_defined_term(question, rows, self.client)
+        if asked:
+            trace["new_term_asked"] = asked
+        return term
 
     def _defined_term(self, split: str, question: str, trace: dict[str, Any]) -> RuleRow | None:
         """The rulebook ranking term the question asks about, if any."""

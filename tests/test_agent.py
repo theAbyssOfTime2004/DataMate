@@ -266,3 +266,139 @@ def test_answer_may_not_read_raw_sheets(con):
     assert run.answer.type == "abstain"
     assert "not raw_N sheets" in client.seen[1][-1]["content"]
     assert "exact name" in client.seen[2][-1]["content"]
+
+
+def test_three_strategies_take_the_majority(con):
+    a = "SELECT COUNT(*) FROM sales_orders"
+    b = "SELECT COUNT(*) FROM orders"
+    rule = "Đơn tính vào doanh thu"
+    # Runs 1 and 2 differ; run 3 sides with run 1.
+    client = _ScriptClient([[_act("answer", sql=a, rule=rule, answer_type="number")],
+                            [_act("answer", sql=b, rule=rule, answer_type="number")],
+                            [_act("answer", sql=a, rule=rule, answer_type="number")]])
+    answer, trace = answer_with_agent("q", AS_OF, _ctx(con), client, judge_threshold=None,
+                                      strategies=(0, 1, 2), min_votes=2)
+    assert answer == Answer(type="number", answer=2) and trace["votes"] == [2, 1]
+    assert [r["strategy"] for r in trace["runs"]] == [0, 1, 2]
+    # Two agreeing runs stop early; an unusable first run still leaves two chances.
+    early = _ScriptClient([[_act("abstain")],
+                           [_act("answer", sql=a, rule=rule, answer_type="number")],
+                           [_act("answer", sql=a, rule=rule, answer_type="number")]])
+    answer, trace = answer_with_agent("q", AS_OF, _ctx(con), early, judge_threshold=None,
+                                      strategies=(0, 1, 2), min_votes=2)
+    assert answer.type == "number" and len(trace["runs"]) == 3
+    # Two unusable runs: the third cannot make two votes, so it is not run.
+    none = _ScriptClient([[_act("abstain")], [_act("abstain")]])
+    answer, trace = answer_with_agent("q", AS_OF, _ctx(con), none, judge_threshold=None,
+                                      strategies=(0, 1, 2), min_votes=2)
+    assert answer.type == "abstain" and len(trace["runs"]) == 2
+
+
+def test_judge_checks_only_the_winning_runs(con):
+    a = "SELECT COUNT(*) FROM sales_orders"
+    b = "SELECT COUNT(*) FROM orders"
+    rule = "Đơn tính vào doanh thu"
+    client = _JudgedClient([[_act("answer", sql=a, rule=rule, answer_type="number")],
+                            [_act("answer", sql=b, rule=rule, answer_type="number")],
+                            [_act("answer", sql=a, rule=rule, answer_type="number")]], 0.95)
+    answer, trace = answer_with_agent("q", AS_OF, _ctx(con), client, strategies=(0, 1, 2))
+    assert answer.type == "number" and client.judged == 2 and len(trace["judge_p"]) == 2
+
+
+def test_strategy_hint_and_brief_in_prompt(con):
+    sql = "SELECT COUNT(*) FROM sales_orders"
+    client = _ScriptClient([[_act("answer", sql=sql, rule="Đơn tính vào doanh thu", answer_type="number")]])
+    ctx = _ctx(con)
+    ctx.brief = "Analyst notes:\n- one order is one room booking"
+    run_agent("q", AS_OF, ctx, client, 2)
+    system, user = client.seen[0][0]["content"], client.seen[0][1]["content"]
+    assert "one room booking" in system and "Work by parts" in user
+
+
+def test_a_failed_query_sent_again_is_not_rerun(con):
+    bad = "SELECT nope FROM orders"
+    client = _ScriptClient([[_act("sql", sql=bad), _act("sql", sql="select  NOPE from orders"), _act("abstain")]])
+    run_agent("q", AS_OF, _ctx(con), client, 0)
+    assert client.seen[1][-1]["content"].startswith("SQL error")
+    assert "already ran this exact query" in client.seen[2][-1]["content"]
+
+
+def test_shop_brief_has_facts_and_notes(con):
+    from datamate.agent.brief import make_brief
+
+    class _Notes:
+        def chat_json(self, messages, schema, schema_name, max_tokens=None, required_keys=None):
+            assert "Data facts:" in messages[1]["content"] and "Đêm phòng" in messages[1]["content"]
+            return {"notes": ["Each order is one room booking.", " "]}
+
+    text = make_brief(con, RuleConfig(), [], "# Khách sạn", list(ROWS), _Notes())
+    assert "orders: 4 rows" in text and "order_date 2026-03-16..2026-03-17" in text
+    assert "status: completed (3), cancelled (1)" in text
+    assert "- Each order is one room booking." in text
+
+
+_NIGHTS = "SELECT order_id, order_date AS event_date, qty AS value, product_name FROM sales_lines"
+
+
+def test_check_view_keeps_only_working_views(con):
+    from datamate.agent.views import MetricView, check_view
+
+    db = AgentDB(con, RuleConfig())
+    try:
+        good = check_view(db, "m_dem_phong", "Đêm phòng", _NIGHTS + ";")
+        assert isinstance(good, MetricView) and good.rows == 2 and good.first_date == "2026-03-16"
+        assert "event_date and value" in check_view(db, "m_x", "x", "SELECT order_id FROM orders")
+        assert "raw_N" in check_view(db, "m_x", "x", "SELECT 1 AS event_date, 1 AS value FROM raw_1")
+        assert "no rows" in check_view(db, "m_x", "x", _NIGHTS + " WHERE FALSE")
+        assert "not a date" in check_view(db, "m_x", "x", "SELECT 'abc' AS event_date, 1 AS value FROM orders")
+        assert check_view(db, "m_x", "x", "SELECT nope FROM orders").startswith("SQL error")
+    finally:
+        db.close()
+
+
+def test_build_views_picks_rows_writes_and_repairs(con):
+    from datamate.agent.views import build_views
+
+    class _Client:
+        def __init__(self):
+            self.calls = []
+
+        def chat_json(self, messages, schema, schema_name, max_tokens=None, required_keys=None):
+            self.calls.append(schema_name)
+            if schema_name == "metric_rows":
+                assert "Đêm phòng" in schema["properties"]["rows"]["items"]["enum"]
+                return {"rows": ["Đêm phòng", "Đơn tính vào doanh thu"]}
+            if "Đêm phòng" in messages[1]["content"]:
+                if len(messages) == 2:  # first try is broken, the repair works
+                    return {"sql": "SELECT nope FROM orders", "note": ""}
+                assert "does not work" in messages[-1]["content"]
+                return {"sql": _NIGHTS, "note": ""}
+            return {"sql": "", "note": "cannot"}
+
+    client = _Client()
+    views = build_views(con, RuleConfig(), [], None, list(ROWS), client)
+    assert [v.name for v in views] == ["m_dem_phong"]
+    assert client.calls == ["metric_rows", "metric_view", "metric_view", "metric_view"]
+
+
+def test_views_reach_the_prompt_the_db_and_the_judge(con):
+    from datamate.agent.views import MetricView
+
+    view = MetricView("m_dem_phong", "Đêm phòng", _NIGHTS, ("order_id", "event_date", "value"), 1, "2026-03-17", "2026-03-17")
+    ctx = _ctx(con)
+    ctx.views = [view]
+    sql = "SELECT SUM(value) FROM m_dem_phong WHERE event_date = DATE '2026-03-17'"
+    client = _JudgedClient([[_act("answer", sql=sql, rule="Đêm phòng", answer_type="number")]] * 2, 0.95)
+    client.chat_choice_probs = lambda messages, choices: (
+        {"yes": 0.95, "no": 0.05} if "View m_dem_phong = SELECT" in messages[-1]["content"] else {"yes": 0.0, "no": 1.0}
+    )
+    answer, trace = answer_with_agent("đêm phòng hôm qua", AS_OF, ctx, client)
+    assert answer == Answer(type="number", answer=1)
+    assert "m_dem_phong (rule \"Đêm phòng\")" in client.seen[0][0]["content"]
+
+
+def test_missing_table_error_lists_the_tables(con):
+    client = _ScriptClient([[_act("sql", sql="SELECT * FROM bookings"), _act("abstain")]])
+    run_agent("q", AS_OF, _ctx(con), client, 0)
+    feedback = client.seen[1][-1]["content"]
+    assert "does not exist" in feedback and "Tables and views: sales_lines, sales_orders" in feedback
