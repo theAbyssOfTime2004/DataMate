@@ -30,7 +30,12 @@ from datamate.mapping.model import (
     TableMapping,
 )
 from datamate.mapping.join_keys import find_join_fix
-from datamate.mapping.validate import Issue, is_id_or_phone_like, validate_mapping
+from datamate.mapping.validate import (
+    Issue,
+    is_id_or_phone_like,
+    validate_mapping,
+    walk_in_label_group,
+)
 from datamate.parse import parse_date, parse_qty
 
 _DATE_KINDS = frozenset(
@@ -1213,11 +1218,18 @@ def infer_mapping(
                 for v in raw_wiv
                 if isinstance(v, str) and not is_id_or_phone_like(v) and v in allowed_cands
             ]
-            if len(walk_in_values) > 3:
+            group = walk_in_label_group(walk_in_values)
+            if len(set(group.values())) > 3:
                 # Validation allows 3 generic labels; keep the most frequent ones (a real
                 # customer name is rarer than "khách lẻ") instead of failing the shop.
+                # Count labels as the ETL matches them, so "Khách lẻ" / "khách lẻ" / "kl"
+                # stay one label and no spelling of a kept label is dropped.
                 rank = {v: i for i, v in enumerate(cand_vals)}
-                walk_in_values = sorted(set(walk_in_values), key=lambda v: rank[v])[:3]
+                best: dict[str, int] = {}
+                for v, g in group.items():
+                    best[g] = min(best.get(g, rank[v]), rank[v])
+                kept = set(sorted(best, key=best.__getitem__)[:3])
+                walk_in_values = [v for v in walk_in_values if group[v] in kept]
         rr = ans_d.get("return_rule", "status")
         return_rule = "negative_qty" if rr == "negative_qty" else "status"
         return True

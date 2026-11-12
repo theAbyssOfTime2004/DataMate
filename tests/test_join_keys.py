@@ -9,6 +9,7 @@ from datamate.io.profile import profile_business
 from datamate.io.raw import read_business
 from datamate.mapping import infer_mapping
 from datamate.mapping.join_keys import find_join_fix, join_ok
+from datamate.mapping.validate import walk_in_label_group
 
 from tests.test_mapping_infer import FakeClient
 
@@ -282,4 +283,54 @@ def test_more_than_three_walk_in_labels_keeps_the_three_most_frequent(tmp_path: 
     res = infer_mapping(raw, profile_business(raw), fake)
     assert res.errors == []
     assert res.mapping is not None
-    assert res.mapping.walk_in_values == ["Khách lẻ", "Khách vãng lai", "Lẻ"]
+    assert sorted(res.mapping.walk_in_values) == ["Khách lẻ", "Khách vãng lai", "Lẻ"]
+
+
+def test_spellings_of_one_walk_in_label_count_once() -> None:
+    group = walk_in_label_group(["lẻ", "kl", "khách lẻ", "Khách lẻ"])
+    assert len(set(group.values())) == 2
+    assert group["kl"] == group["Khách lẻ"] == group["khách lẻ"]
+    assert len(set(walk_in_label_group(["Khách lẻ", "Vãng lai", "Lẻ", "Anh Tuấn"]).values())) == 4
+
+
+def test_walk_in_cap_never_drops_a_spelling_of_a_kept_label(tmp_path: Path) -> None:
+    # The shop writes one walk-in label four ways; the least frequent spelling ("lẻ")
+    # used to be cut by the 3-label cap and was then counted as a real customer.
+    (tmp_path / "README.md").write_text("# Shop\n", encoding="utf-8")
+    names = ["kl"] * 6 + ["khách lẻ"] * 5 + ["Khách lẻ"] * 4 + ["lẻ"] * 3 + ["Anh Tuấn"] * 2
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws.append(["Mã HĐ", "Ngày bán", "Khách", "Trạng thái", "Tổng tiền hàng"])
+    for i, name in enumerate(names, start=1):
+        ws.append([f"ORD{i:02d}", "01/08/2026", name, "Đã xong", "30.000đ"])
+    wb.save(tmp_path / "HoaDon.xlsx")
+    wb.close()
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws.append(["Số HĐ", "Tên món", "SL", "Đơn giá", "Thành tiền"])
+    for i in range(1, len(names) + 1):
+        ws.append([f"ORD{i:02d}", "Trà đá", "1", "30.000đ", "30.000đ"])
+    wb.save(tmp_path / "ChiTiet.xlsx")
+    wb.close()
+    raw = read_business(tmp_path)
+    answers = _ok_answers()
+    orders = {**answers["orders"], "customer_name": "Khách"}
+    fake = FakeClient(
+        {
+            "step_a_table_roles": _roles(),
+            "step_b_order_lines": [answers["lines"]],
+            "step_b_orders": [orders],
+            "step_c_status_map": [{"Đã xong": "completed"}],
+            "step_d_customers_returns": [
+                {"walk_in_values": ["lẻ", "kl", "khách lẻ", "Khách lẻ"], "return_rule": "status"}
+            ],
+        }
+    )
+    res = infer_mapping(raw, profile_business(raw), fake)
+    assert res.errors == []
+    assert res.mapping is not None
+    assert res.mapping.walk_in_values == ["lẻ", "kl", "khách lẻ", "Khách lẻ"]

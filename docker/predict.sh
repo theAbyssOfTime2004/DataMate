@@ -18,7 +18,10 @@ DP_SIZE="${DATAMATE_DP_SIZE:-2}"
 GPU_UTIL="${DATAMATE_GPU_UTIL:-0.90}"
 MAX_SEQS="${DATAMATE_MAX_NUM_SEQS:-16}"
 VLLM_PORT="${DATAMATE_VLLM_PORT:-8000}"
-VLLM_WAIT_S="${DATAMATE_VLLM_WAIT_S:-900}"
+# A cold start (first torch.compile and CUDA graph capture of the image) took 10+ minutes
+# on a slow rented 5090 box; vLLM's own engine wait is 600 s by default.
+VLLM_WAIT_S="${DATAMATE_VLLM_WAIT_S:-1800}"
+export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-1800}"
 # Development only (model comparisons); the defaults are the submitted configuration.
 REASONING_PARSER="${DATAMATE_REASONING_PARSER-qwen3}"
 VLLM_EXTRA=()
@@ -92,38 +95,63 @@ if [[ ! -d "${MODEL_DIR}" ]]; then
   exit 0
 fi
 
-echo "Starting vLLM (${SERVED_NAME}) on 127.0.0.1:${VLLM_PORT} tp=${TP_SIZE} dp=${DP_SIZE} workers=${WORKERS} ..."
-vllm serve "${MODEL_DIR}" \
-  --served-model-name "${SERVED_NAME}" \
-  --host 127.0.0.1 \
-  --port "${VLLM_PORT}" \
-  --tensor-parallel-size "${TP_SIZE}" \
-  --data-parallel-size "${DP_SIZE}" \
-  --max-model-len 16384 \
-  --gpu-memory-utilization "${GPU_UTIL}" \
-  --max-num-seqs "${MAX_SEQS}" \
-  --seed 0 \
-  --enable-prefix-caching \
-  ${REASONING_PARSER:+--reasoning-parser "${REASONING_PARSER}"} \
-  "${VLLM_EXTRA[@]}" \
-  >"${OUT_DIR}/vllm.log" 2>&1 &
-VLLM_PID=$!
+start_vllm() {  # dp: start vLLM with that many model copies, wait until it serves
+  local dp="$1"
+  echo "Starting vLLM (${SERVED_NAME}) on 127.0.0.1:${VLLM_PORT} tp=${TP_SIZE} dp=${dp} workers=${WORKERS} ..."
+  vllm serve "${MODEL_DIR}" \
+    --served-model-name "${SERVED_NAME}" \
+    --host 127.0.0.1 \
+    --port "${VLLM_PORT}" \
+    --tensor-parallel-size "${TP_SIZE}" \
+    --data-parallel-size "${dp}" \
+    --max-model-len 16384 \
+    --gpu-memory-utilization "${GPU_UTIL}" \
+    --max-num-seqs "${MAX_SEQS}" \
+    --seed 0 \
+    --enable-prefix-caching \
+    ${REASONING_PARSER:+--reasoning-parser "${REASONING_PARSER}"} \
+    "${VLLM_EXTRA[@]}" \
+    >>"${OUT_DIR}/vllm.log" 2>&1 &
+  VLLM_PID=$!
+  echo "Waiting for vLLM /v1/models (max ${VLLM_WAIT_S}s) ..."
+  local elapsed=0
+  while [[ "${elapsed}" -lt "${VLLM_WAIT_S}" ]]; do
+    if ! kill -0 "${VLLM_PID}" 2>/dev/null; then
+      echo "ERROR: vLLM exited before becoming ready; see ${OUT_DIR}/vllm.log" >&2
+      return 1
+    fi
+    if curl -sf "http://127.0.0.1:${VLLM_PORT}/v1/models" >/dev/null; then
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  echo "ERROR: vLLM not ready within ${VLLM_WAIT_S}s" >&2
+  return 1
+}
 
-echo "Waiting for vLLM /v1/models (max ${VLLM_WAIT_S}s) ..."
+stop_vllm() {
+  if [[ -n "${VLLM_PID}" ]] && kill -0 "${VLLM_PID}" 2>/dev/null; then
+    kill "${VLLM_PID}" 2>/dev/null || true
+    wait "${VLLM_PID}" 2>/dev/null || true
+  fi
+  pkill -f "vllm serve" 2>/dev/null || true
+  sleep 5
+  VLLM_PID=""
+}
+
 ready=0
-elapsed=0
-while [[ "${elapsed}" -lt "${VLLM_WAIT_S}" ]]; do
-  if ! kill -0 "${VLLM_PID}" 2>/dev/null; then
-    echo "ERROR: vLLM exited before becoming ready; see ${OUT_DIR}/vllm.log" >&2
-    break
-  fi
-  if curl -sf "http://127.0.0.1:${VLLM_PORT}/v1/models" >/dev/null; then
+if start_vllm "${DP_SIZE}"; then
+  ready=1
+else
+  stop_vllm
+  # Second try: the same start again (compile caches written by the first try make it
+  # faster), on one GPU when two were asked for.
+  echo "Retrying the vLLM start with dp=1 ..." >&2
+  if start_vllm 1; then
     ready=1
-    break
   fi
-  sleep 1
-  elapsed=$((elapsed + 1))
-done
+fi
 
 if [[ "${ready}" -ne 1 ]]; then
   echo "ERROR: vLLM failed to start within ${VLLM_WAIT_S}s; writing all-abstain" >&2

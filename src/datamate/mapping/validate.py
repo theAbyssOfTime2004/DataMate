@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import re
+import unicodedata
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -15,6 +16,7 @@ from datamate.mapping.fields import (
     SIMPLE_REQUIRED,
 )
 from datamate.mapping.model import Entity, Mapping, mapping_fingerprint
+from datamate.parse.text import normalize_label
 
 if TYPE_CHECKING:
     from datamate.etl.build import CanonicalData
@@ -66,6 +68,23 @@ _ALLOWED_SHARED_PAIRS: frozenset[frozenset[str]] = frozenset(
 def is_id_or_phone_like(value: str) -> bool:
     s = value.strip()
     return bool(_ID_CODE_RE.match(s) or _PHONE_LIKE_RE.match(s))
+
+
+def _initials(label: str) -> str | None:
+    folded = "".join(
+        ch for ch in unicodedata.normalize("NFD", label) if unicodedata.category(ch) != "Mn"
+    ).replace("đ", "d")
+    words = folded.split()
+    return "".join(w[0] for w in words) if len(words) >= 2 else None
+
+
+def walk_in_label_group(values: list[str]) -> dict[str, str]:
+    """Group key for each walk-in label, as the ETL matches them: case and spacing do not
+    count, and the initials of a listed multi-word label ("kl" for "khách lẻ") are the same
+    label. "lẻ", "kl", "khách lẻ", "Khách lẻ" are two labels, not four."""
+    norms = {v: normalize_label(v) or v for v in values}
+    by_initials = {i: n for n in norms.values() if (i := _initials(n))}
+    return {v: by_initials.get(n, n) for v, n in norms.items()}
 
 
 class Issue(BaseModel):
@@ -254,13 +273,14 @@ def validate_mapping(
                 ),
             )
         )
-    if len(mapping.walk_in_values) > 3:
+    n_labels = len(set(walk_in_label_group(mapping.walk_in_values).values()))
+    if n_labels > 3:
         issues.append(
             Issue(
                 step="D",
                 severity="error",
                 message=(
-                    f"walk_in_values has {len(mapping.walk_in_values)} values "
+                    f"walk_in_values has {n_labels} distinct labels "
                     f"({mapping.walk_in_values}), which exceeds the maximum of 3."
                 ),
             )
