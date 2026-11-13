@@ -2,8 +2,8 @@
 
 Answers Vietnamese questions about a small shop's messy files (Excel / CSV / SQLite) offline.
 Every number is computed by code (DuckDB SQL over a cleaned copy of the shop's data). The language
-model reads files, questions and the rulebook, but never produces an answer value itself. When a
-step is not confident, the question is abstained.
+model reads files, questions and the rulebook, and writes specs or read-only SQL; the answer value
+always comes from executing that code. When a step is not confident, the question is abstained.
 
 ## Run
 
@@ -26,8 +26,8 @@ If vLLM cannot start, it writes an all-abstain `submission.jsonl`. `/data` is ne
 to `/result/work/`.
 
 Measured on a rented 2 × RTX 5090, with this image's install and entrypoint and empty caches:
-- 1000 public questions in 41 min.
-- 631 train-val questions in 17 min; two runs gave PA 0.954 and 0.951.
+- 1000 public questions in 58 min (41 min with the agent fallback off).
+- 631 train-val questions in 21 min; two runs gave PA 0.953 and 0.940.
 - Model loading takes about 2–3 min.
 
 ## Approach
@@ -68,8 +68,19 @@ Measured on a rented 2 × RTX 5090, with this image's install and entrypoint and
 7. **Abstain** whenever any of these fail: votes disagree, a verifier is not confident, a needed
    field was quarantined, or the data cannot support the answer.
 
-There is no logic keyed on business or question identifiers. An agent fallback (read-only SQL loop,
-`src/datamate/agent/`) is in the code but **switched off** (`agent_fallback=False`).
+8. **Agent fallback** (`src/datamate/agent/`, on in `predict.sh`). A question the steps above
+   abstain on for certain reasons (out of scope, low-confidence verifier, parse error, disagreeing
+   votes) goes to a read-only SQL loop: the model writes SELECT queries over the shop's DuckDB
+   database and cites the rulebook row it uses. Two runs with different prompt orders must give the
+   same answer, and a yes/no judge (probability >= 0.9) checks the answer, query and cited rule;
+   otherwise the question is abstained.
+9. **New-term gate** (on in `predict.sh`). `rules/known_rows.json` lists the rule rows of the train
+   rulebook (folded names and words, for comparison only; never in a prompt). When a question asks
+   about a row of `/data/rulebook.md` that is not among them, or has the same name with another
+   definition, the fixed pipeline's answer is not used: the question goes to the agent, else it is
+   abstained.
+
+There is no logic keyed on business or question identifiers.
 
 ## Models
 
@@ -109,7 +120,7 @@ Files and SHA-256 checksums are in `training_code/data_manifest.json`.
 /code/predict.sh        entry point
 /code/src/datamate/     inference code (mapping, etl, query, metrics, systems, agent, llm)
 /code/models/           Qwen3-14B-FP8 weights
-/code/rules/            reference rule settings from the train rulebook (tests only; run time reads /data/rulebook.md)
+/code/rules/            known_rows.json (train rule rows, for the new-term gate) and reference settings for tests; run time reads /data/rulebook.md
 /code/evals/            submission checker, business splits
 /code/training_code/    README + data_manifest.json (no training)
 /code/requirements.txt  pinned extra dependencies (base image vllm/vllm-openai:v0.32.0)
